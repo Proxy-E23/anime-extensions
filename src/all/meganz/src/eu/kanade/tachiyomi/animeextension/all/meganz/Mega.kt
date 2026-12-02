@@ -724,10 +724,11 @@ class Mega :
             summary = "Toca para editar tus enlaces guardados"
             dialogTitle = "Enlaces guardados"
             setDialogMessage(
-                "Una entrada por línea.\n\nEjemplo:\nNombre::URL de MEGA\n\n" +
+                "Una entrada por línea.\n\nEjemplo:\nNombre::URL de MEGA o de transfer.it\n\n" +
                     "Para indicar el estado de emisión, agrega al final ::e (en emisión), " +
                     "::c (completado) o ::d (desconocido).\n" +
                     "Ejemplo: Mi anime::https://mega.nz/folder/abc#clave::c\n\n" +
+                    "También funciona con transfer.it: Mi anime::https://transfer.it/t/abc123::c\n\n" +
                     "Las carpetas marcadas como completadas se comprueban una sola vez; si una se elimina " +
                     "o cambia, usa \"Refrescar enlaces guardados\".\n\n" +
                     "Para eliminar una entrada, borra la línea completa.\n\n" +

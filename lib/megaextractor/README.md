@@ -68,8 +68,39 @@ val videos: List<Video> = extractor.videoFromNode(node, folderHandle = link.hand
 val videos: List<Video> = extractor.videoFromSingleFile(meta)
 ```
 
+## transfer.it support
+
+[transfer.it](https://transfer.it) is a MEGA service (same backend, different
+API cluster). Links look like `https://transfer.it/t/<id>`, with no key in the
+URL. They go through the same entry points as a MEGA folder:
+
+```kotlin
+val link = extractor.parseLink("https://transfer.it/t/MFy3Q6BhyLKa") as MegaLink.Folder
+link.isTransfer // true; link.key is empty
+
+val nodes = extractor.listFolder(link)                 // same call as for MEGA folders
+val videos = extractor.videoFromNode(nodes.first { !it.isFolder })
+```
+
+Extensions do not need any change: every `MegaNode` coming from a transfer
+carries `transferHandle`, and `videoFromNode` uses it to pick the right flow.
+
+How it differs from a MEGA link:
+
+- Endpoint is `bt7.api.mega.co.nz/cs` with `x=<id>`, and the account session is
+  never attached (the server answers `-15` if `x` and `sid` are sent together).
+- Node keys arrive unencrypted in `k` (no `handle:` prefix), so there is no
+  folder master key to apply. Names are still decrypted with the node key.
+- Downloads use `GET /cs/g?x=<id>&n=<node>&fn=<name>` with
+  `Referer: https://transfer.it/`. It answers a `302` to a storage URL that
+  serves the file **already decrypted** and supports `Range`, so these videos
+  skip the local proxy entirely. The URL is temporary and is resolved right
+  before playback.
+
 ## Known limitations
 
+- Password-protected transfer.it transfers are not supported yet (they need a
+  PBKDF2 token derived from the transfer id).
 - Only public links are supported (no login, no shared-with-me content that
   requires an account session).
 - No integrity check against MEGA's MAC verification (the `metaMac` bytes are

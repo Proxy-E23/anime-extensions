@@ -75,6 +75,10 @@ data class MegaNode(
     val fileKey: MegaFileKeyMaterial?,
     // Master key de la propia carpeta, solo si isFolder, para descifrar hijos
     val folderKey: ByteArray?,
+    // Id de la transferencia de transfer.it de la que viene este nodo, o null
+    // si viene de MEGA. Permite a MegaExtractor elegir el flujo de descarga
+    // correcto sin que la extensión tenga que saberlo.
+    val transferHandle: String? = null,
 )
 
 // Todo lo de acá para abajo es material de login/sesión: se queda interno a

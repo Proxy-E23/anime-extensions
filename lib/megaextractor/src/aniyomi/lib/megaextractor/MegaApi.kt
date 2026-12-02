@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -60,6 +61,12 @@ internal class MegaApi(private val client: OkHttpClient) {
         // "cs" (client-server command), no "/cgi/mega" como en versiones
         // antiguas/otros clientes de terceros.
         private const val API_BASE = "https://g.api.mega.co.nz/cs"
+
+        // transfer.it es un servicio de MEGA que usa otro cluster de la API
+        // (bt7) y no necesita sesión ni clave en el link: las node keys las
+        // entrega el servidor sin cifrar al listar la transferencia.
+        private const val TRANSFER_API_BASE = "https://bt7.api.mega.co.nz/cs"
+        private const val TRANSFER_REFERER = "https://transfer.it/"
         private val MEDIA_JSON = "application/json".toMediaType()
 
         // SIDLEN del SDK oficial (megaclient.h): 2*KEYLENGTH(16) +
@@ -85,6 +92,7 @@ internal class MegaApi(private val client: OkHttpClient) {
         attachSession: Boolean = true,
         hashcashHeader: String? = null,
         hashcashRetriesLeft: Int = 5,
+        endpoint: String = API_BASE,
     ): String {
         val session = currentSession
         val params = if (attachSession && session != null) {
@@ -93,7 +101,7 @@ internal class MegaApi(private val client: OkHttpClient) {
             extraParams
         }
 
-        val urlBuilder = StringBuilder(API_BASE)
+        val urlBuilder = StringBuilder(endpoint)
             .append("?id=").append(seqno.getAndIncrement())
         params.forEach { (k, v) -> urlBuilder.append("&").append(k).append("=").append(v) }
         // "v=3" es la versión del protocolo que usa el SDK oficial
@@ -143,7 +151,7 @@ internal class MegaApi(private val client: OkHttpClient) {
                 // una espera barata que no perjudica si la causa es otra).
                 Thread.sleep(1000)
 
-                return call(bodyJson, extraParams, attachSession, "1:$token:$solution", hashcashRetriesLeft - 1)
+                return call(bodyJson, extraParams, attachSession, "1:$token:$solution", hashcashRetriesLeft - 1, endpoint)
             }
 
             val body = response.body.string()
@@ -151,7 +159,7 @@ internal class MegaApi(private val client: OkHttpClient) {
             // La API a veces responde solo un entero (código de error) en vez
             // de un array, p.ej. "-9" para "no existe".
             body.trim().toIntOrNull()?.let { errorCode ->
-                if (errorCode == -15) {
+                if (errorCode == -15 && endpoint == API_BASE) {
                     // API_ESID ("Bad session ID"): el sid guardado ya no
                     // sirve. Se limpia acá mismo para que la app no lo siga
                     // reintentando en cada llamada y para que Ajustes deje
@@ -251,6 +259,151 @@ internal class MegaApi(private val client: OkHttpClient) {
 
         Log.d(tag, "listFolder($folderHandle): ${nodes.size} nodos procesados, ${nodes.count { !it.isFolder }} archivos")
         return nodes
+    }
+
+    // ── transfer.it ──────────────────────────────────────────────────────────
+
+    /**
+     * Lista el árbol completo de una transferencia de transfer.it.
+     *
+     * Diferencias con [listFolder]: usa el cluster bt7 de la API, manda el
+     * id de la transferencia como `x=` y NUNCA adjunta la sesión de cuenta
+     * (el servidor responde -15 si se mandan `x` y `sid` juntos). Además,
+     * las node keys llegan sin cifrar en el campo `k`, sin el prefijo
+     * `handle:` de un link de carpeta de MEGA, así que no hay que
+     * descifrarlas con ninguna master key.
+     */
+    fun listTransfer(transferHandle: String): List<MegaNode> {
+        val bodyJson = """[{"a":"f","c":1,"r":1}]"""
+        val responseBody = try {
+            call(
+                bodyJson,
+                extraParams = transferParams(transferHandle),
+                attachSession = false,
+                endpoint = TRANSFER_API_BASE,
+            )
+        } catch (e: MegaApiException) {
+            throw describeTransferError(e)
+        }
+
+        val firstElement = (json.parseToJsonElement(responseBody) as? JsonArray)?.firstOrNull()
+            ?: throw MegaApiException(-1, "Respuesta vacía al listar la transferencia")
+
+        // A veces el error llega como [-9] en vez de -9 suelto.
+        (firstElement as? JsonPrimitive)?.content?.toIntOrNull()?.let { code ->
+            throw describeTransferError(MegaApiException(code, "Error de la API de transfer.it: $code"))
+        }
+
+        val rawNodes = json.decodeFromJsonElement(MegaFolderResponse.serializer(), firstElement).f ?: emptyList()
+        Log.d(tag, "listTransfer($transferHandle): ${rawNodes.size} nodos crudos recibidos")
+
+        return rawNodes.map { raw ->
+            val nodeKeyRaw = raw.k?.let { runCatching { MegaCrypto.megaBase64Decode(it) }.getOrNull() }
+
+            val (fileKeyMaterial, folderMasterKey) = when {
+                raw.t == 1 && nodeKeyRaw != null && nodeKeyRaw.size == 16 -> null to nodeKeyRaw
+                raw.t == 0 && nodeKeyRaw != null && nodeKeyRaw.size == 32 ->
+                    MegaCrypto.fileKeyFromNodeKey(nodeKeyRaw) to null
+                else -> {
+                    Log.w(tag, "Nodo ${raw.h} (t=${raw.t}) de transferencia sin key resoluble; nodeKeyRaw.size=${nodeKeyRaw?.size}")
+                    null to null
+                }
+            }
+
+            val attrKey = folderMasterKey ?: fileKeyMaterial?.aesKey
+            val name = attrKey?.let { decryptAttrName(raw.a, it) } ?: "(sin nombre)"
+
+            MegaNode(
+                handle = raw.h,
+                parentHandle = raw.p?.takeIf { it.isNotBlank() },
+                isFolder = raw.t == 1,
+                name = name,
+                size = raw.s ?: 0L,
+                timestamp = (raw.ts ?: 0L) * 1000L,
+                fileKey = fileKeyMaterial,
+                folderKey = folderMasterKey,
+                transferHandle = transferHandle,
+            )
+        }
+    }
+
+    /**
+     * Resuelve la URL final de descarga de un archivo de una transferencia.
+     *
+     * El endpoint `/cs/g?x=<transferencia>&n=<nodo>&fn=<nombre>` responde con
+     * un redirect (302) a una URL de almacenamiento que entrega el archivo
+     * YA DESCIFRADO y acepta `Range` (verificado con una transferencia real:
+     * los primeros bytes de un .mkv fueron la cabecera EBML y la respuesta
+     * fue 206 con Content-Range). Por eso transfer.it no necesita el proxy
+     * local de descifrado.
+     *
+     * No se sigue el redirect automáticamente: se lee el `Location` para
+     * poder validar su host antes de entregárselo al reproductor. La URL es
+     * temporal, así que conviene llamar esto justo antes de reproducir.
+     */
+    fun resolveTransferDownloadUrl(transferHandle: String, nodeHandle: String, fileName: String): String {
+        val url = TRANSFER_API_BASE.toHttpUrl().newBuilder()
+            .addPathSegment("g")
+            .addQueryParameter("x", transferHandle)
+            .addQueryParameter("n", nodeHandle)
+            .addQueryParameter("fn", fileName)
+            .build()
+
+        val request = Request.Builder()
+            .url(url)
+            .header("Referer", TRANSFER_REFERER)
+            .build()
+
+        // Cliente aparte para no depender de si el de la extensión sigue
+        // redirects: necesitamos ver el 302 para leer el Location.
+        val noRedirectClient = client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+
+        return noRedirectClient.newCall(request).execute().use { response ->
+            when {
+                response.isRedirect -> {
+                    val location = response.header("Location")
+                        ?: throw MegaApiException(-1, "transfer.it respondió un redirect sin Location")
+                    url.resolve(location)?.toString()
+                        ?: throw MegaApiException(-1, "Location de transfer.it inválido: $location")
+                }
+
+                // Si el servidor entregara el archivo directo (sin redirect),
+                // el propio endpoint sirve como URL de reproducción.
+                response.isSuccessful -> url.toString()
+
+                else -> {
+                    // Peek de pocos bytes: nunca se lee el cuerpo completo por
+                    // si fuera el archivo.
+                    val head = response.peekBody(64).string().trim()
+                    val code = head.toIntOrNull()
+                    throw if (code != null && code < 0) {
+                        describeTransferError(MegaApiException(code, "Error de la API de transfer.it: $code"))
+                    } else {
+                        MegaApiException(-1, "transfer.it respondió HTTP ${response.code} al pedir la descarga")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun transferParams(transferHandle: String): Map<String, String> = mapOf(
+        "x" to transferHandle,
+        "domain" to "transferit",
+        "lang" to "en",
+        "bc" to "1",
+    )
+
+    private fun describeTransferError(e: MegaApiException): MegaApiException = when (e.code) {
+        -9 -> MegaApiException(e.code, "La transferencia de transfer.it no existe o ya fue eliminada")
+        -14 -> MegaApiException(
+            e.code,
+            "No se pudo acceder a la transferencia de transfer.it. Si está protegida con contraseña, " +
+                "todavía no está soportada",
+        )
+        else -> e
     }
 
     /**

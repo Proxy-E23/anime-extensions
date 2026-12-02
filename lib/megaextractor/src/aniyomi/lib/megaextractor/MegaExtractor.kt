@@ -1,6 +1,7 @@
 package aniyomi.lib.megaextractor
 
 import eu.kanade.tachiyomi.animesource.model.Video
+import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 
@@ -10,6 +11,13 @@ import okhttp3.OkHttpClient
  *  - Listado de árboles de carpeta ya descifrados (nombres, tamaños).
  *  - Resolución de un [Video] reproducible a través de un proxy local que
  *    descifra el contenido al vuelo (ver [MegaProxyServer]).
+ *
+ * También soporta transferencias de transfer.it (https://transfer.it/t/<id>),
+ * un servicio de MEGA. Se tratan como una carpeta más: [parseLink] devuelve
+ * un [MegaLink.Folder] con `isTransfer = true`, y [listFolder] y
+ * [videoFromNode] eligen solos el flujo correcto. A diferencia de MEGA, el
+ * servidor de transfer.it entrega el video ya descifrado y con soporte de
+ * `Range`, así que esos videos no pasan por el proxy local.
  *
  * El proxy se comparte (singleton por proceso) entre todos los videos
  * servidos por esta instancia, para no abrir un socket por episodio. No se
@@ -52,6 +60,11 @@ class MegaExtractor(private val client: OkHttpClient) {
      * carpetas siempre se conservan para no perder acceso a sus hijos.
      */
     fun listFolder(folderLink: MegaLink.Folder): List<MegaNode> {
+        if (folderLink.isTransfer) {
+            return api.listTransfer(folderLink.handle)
+                .filter { it.isFolder || it.isVideo() }
+        }
+
         val folderKeyRaw = MegaCrypto.megaBase64Decode(folderLink.key)
         return api.listFolder(folderLink.handle, folderKeyRaw)
             .filter { it.isFolder || it.isVideo() }
@@ -99,6 +112,7 @@ class MegaExtractor(private val client: OkHttpClient) {
     fun listCloudDrive(): List<MegaNode> = api.listCloudDrive().filter { it.isFolder || it.isVideo() }
 
     companion object {
+        private const val TRANSFER_REFERER = "https://transfer.it/"
         private val ALLOWED_DOWNLOAD_HOST_SUFFIXES = listOf(".mega.co.nz", ".mega.nz", ".mega.io")
 
         private val VIDEO_EXTENSIONS = setOf(
@@ -150,6 +164,10 @@ class MegaExtractor(private val client: OkHttpClient) {
      * [Video] cuya URL apunta al proxy (127.0.0.1), no directamente a MEGA.
      */
     fun videoFromNode(node: MegaNode, folderHandle: String? = null): List<Video> {
+        // Los nodos de transfer.it recuerdan su origen (ver MegaNode.transferHandle),
+        // así la extensión no tiene que distinguirlos.
+        node.transferHandle?.let { return videoFromTransferNode(node, it) }
+
         val keyMaterial = node.fileKey
             ?: return emptyList()
 
@@ -163,6 +181,24 @@ class MegaExtractor(private val client: OkHttpClient) {
             totalSize = totalSize,
             displayName = node.name,
         )
+    }
+
+    /**
+     * Resuelve un [Video] de un archivo de transfer.it. Pide la URL final de
+     * descarga justo ahora (es temporal) y la entrega directa al reproductor
+     * con el Referer que exige el servicio: no usa el proxy local porque el
+     * contenido llega descifrado.
+     */
+    private fun videoFromTransferNode(node: MegaNode, transferHandle: String): List<Video> {
+        if (node.isFolder) return emptyList()
+
+        // Si el nombre no se pudo descifrar (queda como "(nombre no disponible)")
+        // se usa el handle: el nombre solo viaja como etiqueta del archivo.
+        val fileName = node.name.takeUnless { it.startsWith("(") } ?: node.handle
+        val location = api.resolveTransferDownloadUrl(transferHandle, node.handle, fileName)
+        val url = secureDownloadUrl(location)
+        val headers = Headers.headersOf("Referer", TRANSFER_REFERER)
+        return listOf(Video(url, node.name, url, headers))
     }
 
     /**
