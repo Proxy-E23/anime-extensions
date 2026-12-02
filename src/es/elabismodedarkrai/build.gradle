@@ -1,7 +1,7 @@
 ext {
     extName = 'El Abismo de Darkrai'
     extClass = '.ElAbismoDeDarkrai'
-    extVersionCode = 6
+    extVersionCode = 7
 }
 
 apply plugin: "kei.plugins.extension.legacy"
