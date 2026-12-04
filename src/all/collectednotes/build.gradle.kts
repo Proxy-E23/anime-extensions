@@ -8,7 +8,7 @@ yuzono {
     name = "Collected Notes"
     // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
     className = "CollectedNotesSrc"
-    versionCode = 14
+    versionCode = 15
     contentWarning = ContentWarning.SAFE
     libVersion = "14"
 

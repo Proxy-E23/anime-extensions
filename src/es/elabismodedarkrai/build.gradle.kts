@@ -8,7 +8,7 @@ yuzono {
     name = "El Abismo de Darkrai"
     // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
     className = "ElAbismoDeDarkrai"
-    versionCode = 8
+    versionCode = 9
     contentWarning = ContentWarning.SAFE
     libVersion = "14"
 

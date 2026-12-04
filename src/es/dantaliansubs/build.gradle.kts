@@ -8,7 +8,7 @@ yuzono {
     name = "DantalianSubs"
     // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
     className = "DantalianSubs"
-    versionCode = 10
+    versionCode = 11
     contentWarning = ContentWarning.SAFE
     libVersion = "14"
 

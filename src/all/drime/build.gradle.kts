@@ -8,7 +8,7 @@ yuzono {
     name = "Drime"
     // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
     className = "DrimeSrc"
-    versionCode = 3
+    versionCode = 4
     contentWarning = ContentWarning.SAFE
     libVersion = "14"
 
