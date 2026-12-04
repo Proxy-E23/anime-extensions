@@ -8,7 +8,7 @@ yuzono {
     name = "Vampir no Fansub"
     // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
     className = "VampirNoFansub"
-    versionCode = 2
+    versionCode = 3
     contentWarning = ContentWarning.SAFE
     libVersion = "14"
 

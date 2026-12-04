@@ -8,7 +8,7 @@ yuzono {
     name = "Gakuensai Fansub"
     // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
     className = "GakuensaiFansub"
-    versionCode = 7
+    versionCode = 8
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 

@@ -8,7 +8,7 @@ yuzono {
     name = "Nyaa (Torrent)"
     // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
     className = "NyaaFactory"
-    versionCode = 17
+    versionCode = 18
     contentWarning = ContentWarning.MIXED
     libVersion = "14"
     torrent = true

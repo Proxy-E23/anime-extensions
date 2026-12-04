@@ -8,7 +8,7 @@ yuzono {
     name = "MediaFire"
     // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
     className = "MediaFireSrc"
-    versionCode = 15
+    versionCode = 16
     contentWarning = ContentWarning.SAFE
     libVersion = "14"
 

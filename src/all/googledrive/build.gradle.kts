@@ -8,7 +8,7 @@ yuzono {
     name = "Google Drive"
     // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
     className = "GoogleDrive"
-    versionCode = 33
+    versionCode = 34
     contentWarning = ContentWarning.SAFE
     libVersion = "14"
 
