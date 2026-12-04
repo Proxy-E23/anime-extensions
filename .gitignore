@@ -17,3 +17,6 @@ nul
 cmdtools.zip
 *.class
 *.jks
+
+__pycache__/
+*.pyc
