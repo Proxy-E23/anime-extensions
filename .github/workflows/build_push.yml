@@ -245,12 +245,13 @@ jobs:
 
       - name: Publish repo
         env:
+          REF_NAME: ${{ github.ref_name }}
           DELETE: ${{ needs.prepare.outputs.delete }}
           FULL_REBUILD: ${{ needs.prepare.outputs.full_rebuild }}
         run: |
           cd repo
           pip install "protobuf>=7.35.1,<8"
-          python ../${{ github.ref_name }}/.github/scripts/publish-repo.py "$DELETE" "$FULL_REBUILD"
+          python "../$REF_NAME/.github/scripts/publish-repo.py" "$DELETE" "$FULL_REBUILD"
 
       - name: Deploy repo
         uses: EndBug/add-and-commit@cc9c08ba6c8df3b93a8f2db63e89b98368ae2ae8 # v11.1.1
