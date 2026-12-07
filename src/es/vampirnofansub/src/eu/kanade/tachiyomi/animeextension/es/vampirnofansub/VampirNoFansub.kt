@@ -142,19 +142,19 @@ class VampirNoFansub : ParsedAnimeHttpLegacySource() {
             paragraphs.map { it.text().trim() }.firstOrNull { it.length > 40 } ?: ""
         }
 
-        val folderLink1080 = content?.let { findOuoFolderLink1080p(it) }
+        val folderLinks = content?.let { findOuoFolderLinks(it) }.orEmpty()
 
+        // El formato [texto](url) se muestra como hipervínculo en la descripción:
+        // al tocarlo se abre la URL en el navegador del dispositivo.
         description = buildString {
-            if (folderLink1080 != null) {
-                append("⚠️ Este fansub protege sus descargas con ouo.io (Cloudflare). ")
-                append("Esta extensión NO resuelve el enlace automáticamente: toca el link de abajo, ")
-                append("resuélvelo en tu navegador (recomendado: uno con bypass de acortadores, ")
-                append("p.ej. Firefox + FastForward) y usa la URL de MediaFire resultante en tu ")
-                append("extensión de MediaFire.\n\n")
-                append("🔗 Carpeta 1080p: $folderLink1080\n\n")
+            if (folderLinks.isNotEmpty()) {
+                append("⚠️ Este fansub protege sus descargas con ouo.io. ")
+                append("Toca un enlace, resuélvelo en tu navegador y pega la URL de ")
+                append("MediaFire resultante en tu extensión de MediaFire.\n\n")
+                folderLinks.forEach { append("🔗 [${it.label}](${it.url})\n\n") }
                 append("---\n\n")
             } else {
-                append("⚠️ No se encontró un enlace de carpeta contenedora (1080p) en esta publicación. ")
+                append("⚠️ No se encontró un enlace de carpeta contenedora en esta publicación. ")
                 append("Es posible que aún no se haya publicado, o que solo existan enlaces por episodio. ")
                 append("Abre la publicación completa en WebView para revisar manualmente.\n\n")
                 append("---\n\n")
@@ -178,49 +178,63 @@ class VampirNoFansub : ParsedAnimeHttpLegacySource() {
         initialized = true
     }
 
+    private data class OuoLink(val label: String, val url: String)
+
+    private val lightRegex = Regex("""liger[oa]|lite|light|720|480|hevc|x265""", RegexOption.IGNORE_CASE)
+
+    /** Texto visible del enlace, más el alt/título de su imagen hija si la tiene. */
+    private fun linkHint(a: Element): String {
+        val imgText = a.selectFirst("img")?.let { img ->
+            img.attr("alt") + " " + img.attr("data-image-title")
+        } ?: ""
+        return "${a.text()} $imgText"
+    }
+
     /**
-     * Busca, dentro del contenido del post, el enlace de ouo.io correspondiente
-     * a la carpeta contenedora (no a episodios sueltos) en su versión 1080p.
+     * Busca, dentro del contenido del post, los enlaces de ouo.io de la carpeta
+     * contenedora (no de episodios sueltos): la versión 1080p y la versión ligera.
      *
      * Estrategia:
-     *  1. Localiza el elemento que contiene el texto "CARPETA CONTENEDORA"
-     *     (indicador de que a partir de ahí vienen los links de la carpeta
-     *     completa, no de episodios individuales).
-     *  2. Entre los elementos posteriores a ese punto, busca enlaces a
-     *     ouo.io cuyo texto visible, o el alt/title de una imagen hija,
-     *     contenga "1080".
-     *  3. Si no se localiza el marcador "CARPETA CONTENEDORA" (posts viejos
-     *     con otro formato), se hace un fallback: se toma el ÚLTIMO enlace
-     *     ouo.io del post que cumpla el criterio de "1080", asumiendo que
-     *     los enlaces de la carpeta contenedora suelen ir al final.
+     *  1. Localiza el elemento que contiene el texto "CARPETA CONTENEDORA" y
+     *     toma los enlaces ouo.io de ahí en adelante.
+     *  2. De esos enlaces, el que mencione "1080" es la carpeta 1080p, y otro
+     *     distinto que mencione ligero/ligera/lite/720/480/HEVC/x265 es la versión ligera.
+     *  3. Si no hay ninguno identificable, se devuelve el primero como
+     *     "Carpeta contenedora" (mejor que nada).
+     *  4. Sin el marcador (posts viejos), solo se toma el último enlace 1080p
+     *     y el último enlace ligero del post.
      */
-    private fun findOuoFolderLink1080p(content: Element): String? {
+    private fun findOuoFolderLinks(content: Element): List<OuoLink> {
         val allElements = content.children()
         val markerIndex = allElements.indexOfFirst {
             it.text().contains("CARPETA CONTENEDORA", ignoreCase = true)
         }
 
-        fun linkIs1080(a: Element): Boolean {
-            val linkText = a.text()
-            if (linkText.contains("1080", ignoreCase = true)) return true
-            val imgAlt = a.selectFirst("img")?.let { img ->
-                img.attr("alt") + " " + img.attr("data-image-title")
-            } ?: ""
-            return imgAlt.contains("1080", ignoreCase = true)
-        }
+        val hasMarker = markerIndex != -1
 
-        if (markerIndex != -1) {
-            val candidateLinks = allElements.subList(markerIndex, allElements.size)
+        val rawLinks: List<Element> = if (hasMarker) {
+            allElements.subList(markerIndex, allElements.size)
                 .flatMap { it.select("a[href*=ouo.io]") }
-            candidateLinks.firstOrNull { linkIs1080(it) }?.let { return it.attr("abs:href") }
-            // Si no hay ninguno marcado como 1080 tras el marcador, devolvemos
-            // el primer enlace ouo.io que aparezca ahí (mejor que nada).
-            candidateLinks.firstOrNull()?.let { return it.attr("abs:href") }
+        } else {
+            content.select("a[href*=ouo.io]")
         }
+        val candidates = rawLinks.distinctBy { it.attr("abs:href") }
 
-        // Fallback sin marcador: último enlace ouo.io del post marcado como 1080.
-        val allOuoLinks = content.select("a[href*=ouo.io]")
-        return allOuoLinks.lastOrNull { linkIs1080(it) }?.attr("abs:href")
+        fun is1080(a: Element) = linkHint(a).contains("1080", ignoreCase = true)
+        fun isLight(a: Element) = !is1080(a) && lightRegex.containsMatchIn(linkHint(a))
+
+        // Con marcador se toma el primero de cada tipo; sin marcador, el último.
+        val link1080 = if (hasMarker) candidates.firstOrNull { is1080(it) } else candidates.lastOrNull { is1080(it) }
+        val linkLight = if (hasMarker) candidates.firstOrNull { isLight(it) } else candidates.lastOrNull { isLight(it) }
+
+        val result = buildList {
+            link1080?.let { add(OuoLink("Carpeta 1080p", it.attr("abs:href"))) }
+            linkLight?.let { add(OuoLink("Carpeta versión ligera", it.attr("abs:href"))) }
+        }
+        if (result.isEmpty() && hasMarker) {
+            candidates.firstOrNull()?.let { return listOf(OuoLink("Carpeta contenedora", it.attr("abs:href"))) }
+        }
+        return result
     }
 
     // ============================== Episodes ================================
