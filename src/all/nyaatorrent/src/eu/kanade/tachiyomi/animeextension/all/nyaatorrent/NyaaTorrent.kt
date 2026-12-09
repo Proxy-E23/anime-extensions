@@ -1265,7 +1265,7 @@ abstract class NyaaTorrent :
 
             // Los episodios se nombran por su posición en la carpeta (Temporada 2: Episodio 1),
             // aunque los archivos traigan numeración absoluta (026, 027...).
-            val epName = buildEpisodeName(file, current, isExtra, useFilename, unknownFolderMap, if (hasOwnLabel) display?.name else null)
+            val epName = buildEpisodeName(file, current, isExtra, useFilename, unknownFolderMap, if (hasOwnLabel) display.name else null)
             val fileSize = file.element.select("span.file-size").text()
             val streamIndex = realIndexMap[file.index] ?: file.index
             val seasonOrder = folderAppearanceOrder[folderKey] ?: 0
