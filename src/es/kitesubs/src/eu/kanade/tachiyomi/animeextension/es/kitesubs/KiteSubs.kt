@@ -30,6 +30,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.parser.Parser
@@ -258,7 +259,15 @@ abstract class KiteSubs :
             if (label.isBlank() || value.isBlank() || value.equals("N/A", ignoreCase = true)) null else "$label: $value"
         }
 
-        description = listOf(synopsis, technical.joinToString("\n")).filter { it.isNotBlank() }.joinToString("\n\n")
+        // Servicios donde está subido el proyecto, según los enlaces de la matriz de episodios;
+        // así se ven sin tener que abrir el webview.
+        val uploadedTo = document.select("table.episode-matrix td.cell-actions a[href]")
+            .mapNotNull { hostLabel(it.attr("href").trim()) }
+            .distinct()
+            .joinToString(", ")
+        val technicalWithHosts = if (uploadedTo.isBlank()) technical else technical + "Subido a: $uploadedTo"
+
+        description = listOf(synopsis, technicalWithHosts.joinToString("\n")).filter { it.isNotBlank() }.joinToString("\n\n")
 
         // Etiquetas de la cabecera: origen (TV/Blu-Ray/Web), tipo y enfoque del subtítulo.
         genre = document.select(".series-hero-content > div.flex.flex-wrap span")
@@ -269,6 +278,19 @@ abstract class KiteSubs :
             .ifBlank { null }
 
         status = SAnime.UNKNOWN
+    }
+
+    // Nombre legible del servicio de un enlace (MediaFire, transfer.it, MEGA...); si no es
+    // uno conocido se muestra su dominio. Los enlaces que no son web (p. ej. magnet) se omiten.
+    private fun hostLabel(href: String): String? {
+        val host = href.toHttpUrlOrNull()?.host?.removePrefix("www.")?.lowercase(Locale.ROOT) ?: return null
+        return when {
+            host.endsWith("mediafire.com") -> "MediaFire"
+            host == "transfer.it" || host.endsWith(".transfer.it") -> "transfer.it"
+            host.endsWith("mega.nz") || host.endsWith("mega.io") -> "MEGA"
+            host.endsWith("drive.google.com") || host.endsWith("docs.google.com") -> "Google Drive"
+            else -> host
+        }
     }
 
     // ============================== Episode list ==============================
