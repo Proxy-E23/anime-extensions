@@ -415,14 +415,14 @@ object Catalogo {
             m.chatId,
             m.id,
             c.video.fileName.orEmpty(),
-            c.video.video.size.toLong(),
+            c.video.video.size,
             m.date.toLong(),
         )
         is TdApi.MessageDocument -> {
             val nombre = c.document.fileName.orEmpty()
             val esVideo = c.document.mimeType.orEmpty().startsWith("video/") ||
                 extensionesVideo.any { nombre.lowercase().endsWith(".$it") }
-            if (esVideo) VideoMensaje(m.chatId, m.id, nombre, c.document.document.size.toLong(), m.date.toLong()) else null
+            if (esVideo) VideoMensaje(m.chatId, m.id, nombre, c.document.document.size, m.date.toLong()) else null
         }
         else -> null
     }
