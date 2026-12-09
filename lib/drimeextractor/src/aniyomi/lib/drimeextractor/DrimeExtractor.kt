@@ -37,7 +37,7 @@ class DrimeExtractor(
         displayName: String = filename.substringBeforeLast('.'),
     ): List<Video> {
         val directUrl = api.resolveDirectUrl(shareHash, linkId, entryHash)
-        return listOf(Video(directUrl, displayName, directUrl, headers))
+        return listOf(Video(videoUrl = directUrl, videoTitle = displayName, headers = headers))
     }
 
     /**
@@ -53,6 +53,6 @@ class DrimeExtractor(
         displayName: String = filename.substringBeforeLast('.'),
     ): List<Video> {
         val directUrl = api.resolveDriveUrl(token, entryHash)
-        return listOf(Video(directUrl, displayName, directUrl, headers))
+        return listOf(Video(videoUrl = directUrl, videoTitle = displayName, headers = headers))
     }
 }

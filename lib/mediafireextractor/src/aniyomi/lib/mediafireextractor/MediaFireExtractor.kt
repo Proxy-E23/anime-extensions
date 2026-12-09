@@ -121,6 +121,6 @@ class MediaFireExtractor(
         val videoHeaders = browserHeaders.newBuilder()
             .set("Referer", "$baseUrl/")
             .build()
-        return listOf(Video(directUrl, displayName, directUrl, videoHeaders))
+        return listOf(Video(videoUrl = directUrl, videoTitle = displayName, headers = videoHeaders))
     }
 }

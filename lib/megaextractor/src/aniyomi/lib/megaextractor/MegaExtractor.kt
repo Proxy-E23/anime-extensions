@@ -198,7 +198,7 @@ class MegaExtractor(private val client: OkHttpClient) {
         val location = api.resolveTransferDownloadUrl(transferHandle, node.handle, fileName)
         val url = secureDownloadUrl(location)
         val headers = Headers.headersOf("Referer", TRANSFER_REFERER)
-        return listOf(Video(url, node.name, url, headers))
+        return listOf(Video(videoUrl = url, videoTitle = node.name, headers = headers))
     }
 
     /**
@@ -252,7 +252,7 @@ class MegaExtractor(private val client: OkHttpClient) {
         )
 
         val localUrl = server.urlFor(token)
-        return listOf(Video(localUrl, displayName, localUrl))
+        return listOf(Video(videoUrl = localUrl, videoTitle = displayName))
     }
 
     /**
