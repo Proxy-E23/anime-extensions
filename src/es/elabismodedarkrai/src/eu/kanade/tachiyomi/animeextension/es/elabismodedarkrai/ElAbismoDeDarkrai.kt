@@ -9,18 +9,25 @@ import aniyomi.lib.megaextractor.MegaLink
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
 import keiyoushi.network.rateLimit
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.useAsJsoup
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -41,13 +48,11 @@ import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.seconds
 
-class ElAbismoDeDarkrai :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class ElAbismoDeDarkrai :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "El Abismo de Darkrai"
-    override val baseUrl = "https://sites.google.com/view/elabismodedarkrai"
-    override val lang = "es"
     override val supportsLatest = false
 
     // Las miniaturas viven en el mismo Google Sites que las páginas y, al llenarse
@@ -61,13 +66,11 @@ class ElAbismoDeDarkrai :
     //    archivo y no vuelve a pedirse, ni siquiera tras cerrar y reabrir la app.
     // 3. Se espacian las peticiones que sí van a la red.
     // El resto del tráfico (páginas, MEGA) no se toca.
-    override val client: OkHttpClient by lazy {
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder {
         val thumbnailDir = File(Injekt.get<Application>().cacheDir, "source_${id}_thumbs")
-        super.client.newBuilder()
-            .rateLimit(permits = THUMBNAIL_REQUESTS_PER_SECOND, period = 1.seconds) { isThumbnailUrl(it) }
+        return rateLimit(permits = THUMBNAIL_REQUESTS_PER_SECOND, period = 1.seconds) { isThumbnailUrl(it) }
             .addInterceptor(ThumbnailRetryInterceptor())
             .addInterceptor(ThumbnailDiskCacheInterceptor(thumbnailDir))
-            .build()
     }
 
     private val extractor by lazy { MegaExtractor(client) }
@@ -154,11 +157,9 @@ class ElAbismoDeDarkrai :
     private var allCategoriesCache: List<SAnime>? = null
 
     private fun currentCategoryPath(filters: AnimeFilterList): String? {
-        val filter = filters.filterIsInstance<CategoryFilter>().firstOrNull()
+        val filter = filters.firstInstanceOrNull<CategoryFilter>()
         return filter?.getValue()?.ifBlank { null }
     }
-
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/${categories.first().path}", headers)
 
     // La lista completa ya está en memoria; se entrega en bloques para que la app
     // no pida cientos de miniaturas de golpe (las pide al hacer scroll).
@@ -191,7 +192,7 @@ class ElAbismoDeDarkrai :
     private suspend fun getAnimeForCategory(categoryPath: String): List<SAnime> {
         categoryCache[categoryPath]?.let { return it }
 
-        val document = client.newCall(GET("$baseUrl/$categoryPath", headers)).execute().asJsoup()
+        val document = client.get("$baseUrl/$categoryPath", headers).useAsJsoup()
         val list = parseCategoryDocument(document)
         categoryCache[categoryPath] = list
         return list
@@ -262,7 +263,7 @@ class ElAbismoDeDarkrai :
         }
     }
 
-    private fun parseCategoryDocument(document: Document): List<SAnime> {
+    private suspend fun parseCategoryDocument(document: Document): List<SAnime> {
         val results = mutableListOf<SAnime>()
         val thumbnails = mutableMapOf<String, String>()
         // href de la sub-página -> título de la card que la enlaza en la categoría
@@ -270,7 +271,7 @@ class ElAbismoDeDarkrai :
         // abreviado de la propia sub-página).
         val subPages = linkedMapOf<String, String?>()
 
-        document.select(popularAnimeSelector()).forEach { card ->
+        document.select(cardSelector).forEach { card ->
             val link = card.selectFirst("a")
             val img = card.selectFirst("img.CENy8b")
             val titleText = findCardTitle(card)
@@ -321,10 +322,10 @@ class ElAbismoDeDarkrai :
         return results.distinctBy { it.url }
     }
 
-    private fun resolveSubPage(href: String, categoryCardTitle: String?, thumbnails: MutableMap<String, String>): List<SAnime> {
+    private suspend fun resolveSubPage(href: String, categoryCardTitle: String?, thumbnails: MutableMap<String, String>): List<SAnime> {
         val fullUrl = if (href.startsWith("http")) href else "https://sites.google.com$href"
         val document = try {
-            client.newCall(GET(fullUrl, headers)).execute().asJsoup()
+            client.get(fullUrl, headers).useAsJsoup()
         } catch (_: Exception) {
             return emptyList()
         }
@@ -333,7 +334,7 @@ class ElAbismoDeDarkrai :
             ?: document.selectFirst("title")?.text()?.substringAfter(" - ")?.trim()
 
         val entries = mutableListOf<SAnime>()
-        document.select(popularAnimeSelector()).forEach { card ->
+        document.select(cardSelector).forEach { card ->
             val link = card.selectFirst("a") ?: return@forEach
             val img = card.selectFirst("img.CENy8b")
             val href2 = link.attr("href")
@@ -403,30 +404,11 @@ class ElAbismoDeDarkrai :
     // la clase "tyJCtd baZpAe" y también puede tener un <a> adentro (el ícono de
     // "copiar vínculo" de los encabezados, o un link dentro del texto como
     // "(OVAS)"), lo que generaba entradas fantasma "Sin título".
-    override fun popularAnimeSelector(): String = "div.tyJCtd.baZpAe:has(a.fqo2vd)"
-
-    override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create()
-
-    override fun popularAnimeNextPageSelector(): String? = null
-
-    // ============================= Latest updates ============================
-    // supportsLatest = false: estos métodos no se invocan nunca, pero la clase
-    // abstracta los exige igual.
-
-    override fun latestUpdatesRequest(page: Int): Request = GET("$baseUrl/${categories.first().path}", headers)
-    override fun latestUpdatesSelector(): String = popularAnimeSelector()
-    override fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create()
-    override fun latestUpdatesNextPageSelector(): String? = null
+    private val cardSelector = "div.tyJCtd.baZpAe:has(a.fqo2vd)"
 
     // =============================== Búsqueda ================================
     // No hay buscador real en el sitio: se busca por título entre lo ya
     // cargado de la categoría elegida en el filtro.
-
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = GET("$baseUrl/${categories.first().path}", headers)
-
-    override fun searchAnimeSelector(): String = popularAnimeSelector()
-    override fun searchAnimeFromElement(element: Element): SAnime = SAnime.create()
-    override fun searchAnimeNextPageSelector(): String? = null
 
     // Sin categoría elegida en el filtro ("Todas"): se busca en el listado
     // combinado de Populares. Con categoría elegida, se acota a esa sola.
@@ -443,21 +425,28 @@ class ElAbismoDeDarkrai :
 
     // ============================== Detalles =================================
 
-    override fun animeDetailsParse(document: Document): SAnime = throw UnsupportedOperationException()
-
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime = anime
+    // El sitio no tiene ficha: los datos de la entrada ya vienen completos del listado
+    // (título, portada y categoría), así que los detalles se devuelven tal cual y solo se
+    // resuelven los episodios.
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
 
     // ============================== Episodios =================================
     // Cada "anime" ES un link de MEGA. Si es una carpeta, cada archivo de video
     // dentro se expone como un episodio; si es un archivo único, hay un solo
     // episodio.
 
-    // Nunca se invocan: getEpisodeList() está sobreescrito abajo y no pasa por
-    // el flujo de parseo por selector/elemento.
-    override fun episodeListSelector(): String = throw UnsupportedOperationException()
-    override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
+    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    // Bloqueante: se llama desde Dispatchers.IO.
+    private fun listEpisodes(anime: SAnime): List<SEpisode> {
         val link = extractor.parseLink(anime.url)
             ?: throw Exception("No se pudo interpretar el link de MEGA.")
 
@@ -550,9 +539,10 @@ class ElAbismoDeDarkrai :
 
     // ================================ Video ===================================
 
-    override fun videoUrlParse(response: okhttp3.Response): String = throw UnsupportedOperationException()
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) { resolveVideos(episode).toHosterList() }
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    // Bloqueante: se llama desde Dispatchers.IO.
+    private fun resolveVideos(episode: SEpisode): List<Video> {
         if (episode.url.isBlank()) throw Exception("URL de MEGA no encontrada para este episodio.")
         val data = decodeEpisodeUrl(episode.url)
 

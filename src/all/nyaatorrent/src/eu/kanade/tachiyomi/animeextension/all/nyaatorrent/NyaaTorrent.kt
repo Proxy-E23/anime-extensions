@@ -10,19 +10,24 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.await
-import eu.kanade.tachiyomi.network.awaitSuccess
-import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.applicationContext
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.useAsJsoup
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Headers
-import okhttp3.Request
-import okhttp3.Response
+import okhttp3.HttpUrl
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -35,19 +40,26 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import kotlin.coroutines.cancellation.CancellationException
 
-class NyaaTorrent(extName: String, private val extURL: String, private val extId: Int) :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class NyaaTorrent :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = extName
-
-    override val baseUrl by lazy {
-        preferences.getString(PREF_DOMAIN_KEY, extURL)?.trim().takeIf { it?.isNotEmpty() ?: false } ?: extURL
-    }
-
-    override val lang = "all"
-
     private val preferences by getPreferencesLazy()
+
+    // Nyaa y Sukebei comparten esta clase: cada una es una fuente generada por el DSL con su
+    // propio nombre (antes eran parámetros del constructor de la fábrica).
+    private val isSukebei: Boolean get() = name.contains("sukebe", ignoreCase = true)
+
+    private val defaultUrl: String get() = if (isSukebei) "https://sukebei.nyaa.si" else "https://nyaa.si"
+
+    // Dominio personalizable desde Ajustes. Con getter (no lazy) para que el cambio aplique
+    // sin reiniciar. El valor del DSL solo se usa como metadato y para el deeplink.
+    override val baseUrl: String
+        get() = preferences.getString(PREF_DOMAIN_KEY, defaultUrl)?.trim()
+            .takeIf { !it.isNullOrEmpty() }
+            ?.trimEnd('/')
+            ?: defaultUrl
 
     override val supportsLatest = true
 
@@ -105,35 +117,25 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
     // se queda únicamente a nivel de torrent (ver isAnimeFullyIgnored).
 
     // ============================== Popular ===============================
-    override fun popularAnimeRequest(page: Int): Request {
-        val categoryParam = if (extId == 1) "1_0" else "1_1"
-        return GET("$baseUrl/?f=0&c=$categoryParam&p=$page&s=seeders&o=desc")
-    }
-
-    override fun popularAnimeSelector(): String = animeSelector
-    override fun popularAnimeFromElement(element: Element): SAnime = animeFromElement(element)
-    override fun popularAnimeNextPageSelector(): String = animeNextPageSelector
-
-    override fun popularAnimeParse(response: Response): AnimesPage {
-        val page = super.popularAnimeParse(response)
-        val filtered = page.animes.filterNot { isAnimeFullyIgnored(it.title) }
-        return AnimesPage(filtered, page.hasNextPage)
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
+        val categoryParam = if (!isSukebei) "1_0" else "1_1"
+        val document = client.get("$baseUrl/?f=0&c=$categoryParam&p=$page&s=seeders&o=desc", headers).useAsJsoup()
+        return parseAnimeList(document)
     }
 
     // =============================== Latest ===============================
-    override fun latestUpdatesRequest(page: Int): Request {
-        val categoryParam = if (extId == 1) "1_0" else "1_1"
-        return GET("$baseUrl/?f=0&c=$categoryParam&p=$page")
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
+        val categoryParam = if (!isSukebei) "1_0" else "1_1"
+        val document = client.get("$baseUrl/?f=0&c=$categoryParam&p=$page", headers).useAsJsoup()
+        return parseAnimeList(document)
     }
 
-    override fun latestUpdatesSelector(): String = animeSelector
-    override fun latestUpdatesFromElement(element: Element): SAnime = animeFromElement(element)
-    override fun latestUpdatesNextPageSelector(): String = animeNextPageSelector
-
-    override fun latestUpdatesParse(response: Response): AnimesPage {
-        val page = super.latestUpdatesParse(response)
-        val filtered = page.animes.filterNot { isAnimeFullyIgnored(it.title) }
-        return AnimesPage(filtered, page.hasNextPage)
+    // Listado de torrents (Populares, Recientes y Búsqueda): filas de la tabla, siguiente
+    // página y descarte de los torrents cuyas resoluciones están todas ignoradas.
+    private fun parseAnimeList(document: Document): AnimesPage {
+        val animes = document.select(animeSelector).map(::animeFromElement)
+        val hasNextPage = document.selectFirst(animeNextPageSelector) != null
+        return AnimesPage(animes.filterNot { isAnimeFullyIgnored(it.title) }, hasNextPage)
     }
 
     // ====================== Título del sintético (group) ======================
@@ -199,7 +201,7 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
 
     private suspend fun groupTitle(query: String, encodedQuery: String, categoryParam: String): String = try {
         val searchUrl = "$baseUrl/?f=0&c=$categoryParam&s=id&o=desc&q=$encodedQuery&p=1"
-        val document = client.newCall(GET(searchUrl)).awaitSuccess().use { it.asJsoup() }
+        val document = client.get(searchUrl, headers).useAsJsoup()
         val firstTitle = document.selectFirst("$animeSelector td:nth-child(2) a:not(.comments)")?.attr("title")
         chooseGroupTitle(query, firstTitle)
     } catch (e: CancellationException) {
@@ -355,33 +357,29 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
         return when {
             query.startsWith(PREFIX_SEARCH) -> {
                 val id = query.removePrefix(PREFIX_SEARCH).trim()
-                client.newCall(GET("$baseUrl/view/$id"))
-                    .awaitSuccess()
-                    .use { searchAnimeByIdParse(it, id) }
+                searchAnimeByIdParse(client.get("$baseUrl/view/$id", headers).useAsJsoup(), id)
             }
             looseTorrentId != null -> {
                 // ID suelto (2170358) o enlace de Nyaa (https://nyaa.si/view/2170358).
                 // Si ese torrent no existe, se cae a la búsqueda normal con el mismo texto.
-                val response = client.newCall(GET("$baseUrl/view/$looseTorrentId")).await()
+                val response = client.get("$baseUrl/view/$looseTorrentId", headers, ensureSuccess = false)
                 if (response.isSuccessful) {
-                    searchAnimeByIdParse(response, looseTorrentId)
+                    searchAnimeByIdParse(response.useAsJsoup(), looseTorrentId)
                 } else {
                     response.close()
-                    super.getSearchAnime(page, query, filters)
+                    searchDefault(page, query, filters)
                 }
             }
             query.startsWith(PREFIX_DBATCH) -> {
                 val parts = query.removePrefix(PREFIX_DBATCH).split(":")
                 val id = parts[0]
                 val rangeSpec = parts.getOrNull(1)
-                client.newCall(GET("$baseUrl/view/$id"))
-                    .awaitSuccess()
-                    .use { response -> searchAnimeByDbatchParse(response, id, rangeSpec) }
+                searchAnimeByDbatchParse(client.get("$baseUrl/view/$id", headers).useAsJsoup(), id, rangeSpec)
             }
             groupRequest != null -> {
                 val realQuery = groupRequest.query
                 val encodedQuery = URLEncoder.encode(realQuery, "UTF-8")
-                val categoryParam = if (extId == 1) "1_0" else "1_1"
+                val categoryParam = if (!isSukebei) "1_0" else "1_1"
                 // gmode solo viaja en la URL cuando no es "agrupar todo": así las URLs de los
                 // sintéticos ya guardados (sin gmode) siguen idénticas y se comportan igual.
                 val modeParam = if (groupRequest.mode != GROUP_MODE_ALL) "&gmode=${groupRequest.mode}" else ""
@@ -398,15 +396,14 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
                 }
                 AnimesPage(listOf(anime), false)
             }
-            else -> super.getSearchAnime(page, query, filters)
+            else -> searchDefault(page, query, filters)
         }
     }
 
-    private fun searchAnimeByIdParse(response: Response, torrentId: String): AnimesPage {
-        val document = response.use { it.asJsoup() }
-        // animeDetailsParse no rellena url ni title, y en Aniyomi son obligatorios
+    private fun searchAnimeByIdParse(document: Document, torrentId: String): AnimesPage {
+        // parseDetails no rellena url ni title, y en Aniyomi son obligatorios
         // (sin ellos el resultado falla con "lateinit property url has not been initialized").
-        val details = animeDetailsParse(document).apply {
+        val details = parseDetails(document).apply {
             url = "/view/$torrentId"
             title = document.select("h3.panel-title").text().ifEmpty { "Torrent $torrentId" }
         }
@@ -428,11 +425,10 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
     }
 
     private fun searchAnimeByDbatchParse(
-        response: Response,
+        document: Document,
         torrentId: String,
         rangeSpec: String? = null,
     ): AnimesPage {
-        val document = response.asJsoup()
         val magnet = document.selectFirst("a[href^='magnet:']")?.attr("href").orEmpty()
         if (magnet.isEmpty()) return AnimesPage(emptyList(), false)
 
@@ -489,8 +485,9 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
         return AnimesPage(animes, false)
     }
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val groupFilter = filters.filterIsInstance<GroupFilter>().firstOrNull()
+    // Búsqueda normal en la lista de Nyaa (con orden, filtro, categoría y agrupación).
+    private suspend fun searchDefault(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+        val groupFilter = filters.firstInstanceOrNull<GroupFilter>()
         val shouldGroup = groupFilter?.state == true && query.isNotEmpty()
         val cleanQuery = when {
             shouldGroup -> query
@@ -501,7 +498,7 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
         var sortParam = "id"
         var sortDirection = "desc"
         var filterParam = "0"
-        var categoryParam = if (extId == 1) "1_0" else "1_1"
+        var categoryParam = if (!isSukebei) "1_0" else "1_1"
         filters.forEach { filter ->
             when (filter) {
                 is SortList -> {
@@ -514,21 +511,41 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
             }
         }
         val groupedParam = if (shouldGroup) "&grouped=1" else ""
-        return GET("$baseUrl/?f=$filterParam&c=$categoryParam&s=$sortParam&o=$sortDirection&q=$encodedQuery&p=$page$groupedParam")
+        val url = "$baseUrl/?f=$filterParam&c=$categoryParam&s=$sortParam&o=$sortDirection&q=$encodedQuery&p=$page$groupedParam"
+        return parseAnimeList(client.get(url, headers).useAsJsoup())
     }
 
-    override fun searchAnimeSelector() = animeSelector
-    override fun searchAnimeFromElement(element: Element) = animeFromElement(element)
-    override fun searchAnimeNextPageSelector() = animeNextPageSelector
-
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        val page = super.searchAnimeParse(response)
-        val filtered = page.animes.filterNot { isAnimeFullyIgnored(it.title) }
-        return AnimesPage(filtered, page.hasNextPage)
+    // ======================= Anime Details / Episodes ======================
+    // La página del anime se descarga una sola vez y se comparte entre detalles y episodios.
+    // La url interna codifica el tipo de entrada (view, grouped=1, dbatch=...), y tanto los
+    // detalles como los episodios la leen de la url final de la respuesta.
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        val response = client.get(getAnimeUrl(anime), headers)
+        val pageUrl = response.request.url
+        val document = response.useAsJsoup()
+        return SAnimeUpdate(
+            anime = if (fetchDetails) applyDetails(anime, document) else anime,
+            // Los episodios agrupados y los batches consultan más páginas de forma bloqueante.
+            episodes = if (fetchEpisodes) withContext(Dispatchers.IO) { parseEpisodes(document, pageUrl) } else episodes,
+        )
     }
 
-    // =========================== Anime Details ============================
-    override fun animeDetailsParse(document: Document): SAnime {
+    private fun applyDetails(anime: SAnime, document: Document): SAnime {
+        val details = parseDetails(document)
+        details.thumbnail_url?.let { anime.thumbnail_url = it }
+        details.genre?.let { anime.genre = it }
+        details.description?.let { anime.description = it }
+        details.author?.let { anime.author = it }
+        anime.status = details.status
+        return anime
+    }
+
+    private fun parseDetails(document: Document): SAnime {
         val anime = SAnime.create()
         val location = document.location()
         val isGrouped = location.contains("grouped=1")
@@ -635,29 +652,27 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
         }
     }
 
-    override fun episodeListSelector() = "div.torrent-file-list ul li"
-
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val url = response.request.url.toString()
+    // `pageUrl` es la url final de la página del anime: indica si es agrupado, batch o torrent suelto.
+    private fun parseEpisodes(document: Document, pageUrl: HttpUrl): List<SEpisode> {
+        val urlString = pageUrl.toString()
         return when {
-            url.contains("grouped=1") -> episodeListGroupedParse(url)
-            url.contains("dbatch=") -> episodeListDbatchParse(response)
-            else -> episodeListSingleParseHtml(response)
+            urlString.contains("grouped=1") -> episodeListGroupedParse(urlString)
+            urlString.contains("dbatch=") -> episodeListDbatchParse(document, pageUrl)
+            else -> episodeListSingleParseDocument(document, torrentIdFromUrl(urlString), includeSeedersLeechers = false)
         }
     }
 
-    private fun episodeListDbatchParse(response: Response): List<SEpisode> {
-        val document = response.asJsoup()
+    private fun episodeListDbatchParse(document: Document, pageUrl: HttpUrl): List<SEpisode> {
         val magnet = document.selectFirst("a[href^='magnet:']")?.attr("href").orEmpty()
         if (magnet.isEmpty()) return emptyList()
 
-        val torrentId = response.request.url.toString()
+        val torrentId = pageUrl.toString()
             .substringAfter("/view/")
             .substringBefore("/")
             .substringBefore("#")
             .substringBefore("?")
 
-        val rawDbatch = response.request.url.queryParameter("dbatch") ?: return emptyList()
+        val rawDbatch = pageUrl.queryParameter("dbatch") ?: return emptyList()
         val allowedIndices = rawDbatch.split(",").mapNotNull { it.trim().toIntOrNull() }.toSet()
 
         val torrentDate = parseDate(
@@ -731,7 +746,7 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
         var hasNextPage = true
         while (hasNextPage) {
             val searchUrl = "$baseUrl/?f=0&c=$categoryParam&s=id&o=desc&q=$encodedQuery&p=$page"
-            val searchDoc = client.newCall(GET(searchUrl)).execute().use { it.asJsoup() }
+            val searchDoc = client.newCall(GET(searchUrl)).execute().useAsJsoup()
             searchDoc.select(animeSelector).forEach { row ->
                 val a = row.selectFirst("td:nth-child(2) a:not(.comments)") ?: return@forEach
                 val href = a.attr("href")
@@ -1150,15 +1165,6 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
         }
     }
 
-    private fun episodeListSingleParseHtml(response: Response, includeSeedersLeechers: Boolean = false): List<SEpisode> {
-        val document = response.asJsoup()
-        return episodeListSingleParseDocument(
-            document,
-            torrentIdFromUrl(response.request.url.toString()),
-            includeSeedersLeechers,
-        )
-    }
-
     // liveStats: seeders/leechers frescos (de la fila de la lista) para cuando la página viene del caché.
     private fun episodeListSingleParseDocument(
         document: Document,
@@ -1291,17 +1297,11 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
     private fun parseDate(dateStr: String): Long = runCatching { DATE_FORMATTER.parse(dateStr)?.time }
         .getOrNull() ?: 0L
 
-    override fun episodeFromElement(element: Element) = throw Exception("Not used")
-
-    // ============================ Video Links =============================
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    // ============================== Hosters ===============================
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val magnetUrl = episode.url
-        return listOf(Video(magnetUrl, episode.name, magnetUrl))
+        return listOf(Video(videoUrl = magnetUrl, videoTitle = episode.name)).toHosterList()
     }
-
-    override fun videoListSelector() = throw Exception("Not used")
-    override fun videoFromElement(element: Element) = throw Exception("Not used")
-    override fun videoUrlParse(response: okhttp3.Response) = throw Exception("Not used")
 
     // ========================== Preferences ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -1313,7 +1313,7 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
             setOnPreferenceChangeListener { _, newValue ->
                 val trimmedValue = (newValue as String).trim()
                 if (trimmedValue.isBlank()) {
-                    preferences.edit().putString(key, extURL).apply()
+                    preferences.edit().putString(key, defaultUrl).apply()
                     Toast.makeText(screen.context, "URL predeterminada restaurada. Reinicia la app para aplicar el nuevo ajuste.", Toast.LENGTH_LONG).show()
                 } else {
                     preferences.edit().putString(key, trimmedValue).apply()
@@ -1371,19 +1371,23 @@ class NyaaTorrent(extName: String, private val extURL: String, private val extId
         override fun toString() = name
     }
     private class CategoriesList(availableCategories: Array<String>) : AnimeFilter.Select<String>("Categoría", availableCategories)
-    private val availableCategories = if (extId == 1) {
-        listOf(
-            Category("Todas", "1_0"),
-            Category("Video musical de anime", "1_1"),
-            Category("Traducido al inglés", "1_2"),
-            Category("No traducido al inglés", "1_3"),
-            Category("Raw", "1_4"),
-        )
-    } else {
-        listOf(
-            Category("Anime", "1_1"),
-            Category("Real Life", "2_2"),
-        )
+
+    // Lazy: depende de `name`, que lo genera el DSL y no existe aún al construir la clase.
+    private val availableCategories by lazy {
+        if (!isSukebei) {
+            listOf(
+                Category("Todas", "1_0"),
+                Category("Video musical de anime", "1_1"),
+                Category("Traducido al inglés", "1_2"),
+                Category("No traducido al inglés", "1_3"),
+                Category("Raw", "1_4"),
+            )
+        } else {
+            listOf(
+                Category("Anime", "1_1"),
+                Category("Real Life", "2_2"),
+            )
+        }
     }
 
     private class GroupFilter : AnimeFilter.CheckBox("Agrupar resultados")

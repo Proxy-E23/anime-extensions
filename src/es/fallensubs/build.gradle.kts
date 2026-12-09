@@ -6,11 +6,9 @@ plugins {
 
 yuzono {
     name = "FallenSubs"
-    // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
-    className = "FallenSubs"
-    versionCode = 19
+    versionCode = 20
     contentWarning = ContentWarning.SAFE
-    libVersion = "14"
+    libVersion = "16"
 
     source {
         lang = "es"

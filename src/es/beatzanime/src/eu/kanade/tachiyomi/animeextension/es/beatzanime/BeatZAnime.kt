@@ -5,36 +5,35 @@ import aniyomi.lib.filenameutils.FilenameUtils
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.network.post
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.useAsJsoup
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
-class BeatZAnime :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class BeatZAnime :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "BeatZ Anime"
-
-    override val baseUrl = "https://www.beatz-anime.net"
 
     private val indexHost = "bz.beatz-anime.net"
     private val indexHttpUrl = "https://$indexHost".toHttpUrl()
-
-    override val lang = "es"
 
     override val supportsLatest = true
 
@@ -46,71 +45,62 @@ class BeatZAnime :
     // ============================== Popular ===============================
     // El catálogo completo vive en /lista-animes/ sin paginación de servidor.
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/lista-animes/", headers)
-
-    override fun popularAnimeSelector(): String = "div.anime-card"
-
-    override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
-        thumbnail_url = element.selectFirst("img.anime-poster")?.imgAttr()
-        with(element.selectFirst("a.anime-poster-link")!!) {
-            setUrlWithoutDomain(attr("abs:href"))
-        }
-        title = element.selectFirst("span.overlay-title-link")?.text().orEmpty()
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
+        val document = client.get("$baseUrl/lista-animes/", headers).useAsJsoup()
+        val animes = document.select(CATALOG_SELECTOR).mapNotNull(::catalogAnime)
+        return AnimesPage(animes, false)
     }
 
-    override fun popularAnimeNextPageSelector(): String? = null
+    private fun catalogAnime(element: Element): SAnime? {
+        val link = element.selectFirst("a.anime-poster-link") ?: return null
+        return SAnime.create().apply {
+            thumbnail_url = element.selectFirst("img.anime-poster")?.imgAttr()
+            setUrlWithoutDomain(link.attr("abs:href"))
+            title = element.selectFirst("span.overlay-title-link")?.text().orEmpty()
+        }
+    }
 
     // =============================== Latest ===============================
 
-    override fun latestUpdatesRequest(page: Int): Request {
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
         val url = if (page > 1) {
             "$baseUrl/index.php?pagina=$page"
         } else {
             "$baseUrl/"
         }
 
-        return GET(url, headers)
-    }
-    override fun latestUpdatesSelector(): String = ".row > div:has(a.titulo-largo)"
-
-    override fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create().apply {
-        thumbnail_url = element.selectFirst("img")?.imgAttr()
-        with(element.selectFirst("a.titulo-largo")!!) {
-            setUrlWithoutDomain(attr("abs:href"))
-            title = text()
+        val document = client.get(url, headers).useAsJsoup()
+        val animes = document.select(".row > div:has(a.titulo-largo)").mapNotNull { element ->
+            val link = element.selectFirst("a.titulo-largo") ?: return@mapNotNull null
+            SAnime.create().apply {
+                thumbnail_url = element.selectFirst("img")?.imgAttr()
+                setUrlWithoutDomain(link.attr("abs:href"))
+                title = link.text()
+            }
         }
+        val hasNextPage = document.selectFirst("ul.pagination > li.active + li:not(.disabled)") != null
+        return AnimesPage(animes, hasNextPage)
     }
-
-    override fun latestUpdatesNextPageSelector(): String = "ul.pagination > li.active + li:not(.disabled)"
 
     // =============================== Search ===============================
     // /lista-animes/ no filtra en el servidor: siempre devuelve el catálogo
     // completo, con los datos de filtro en atributos data-* de cada tarjeta,
     // y el sitio filtra en el navegador con JS. Como la extensión no ejecuta
-    // JS, se sobrescribe getSearchAnime para replicar ese filtrado en Kotlin.
-
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = GET("$baseUrl/lista-animes/", headers)
-
-    override fun searchAnimeSelector(): String = popularAnimeSelector()
-
-    override fun searchAnimeFromElement(element: Element): SAnime = popularAnimeFromElement(element)
-
-    override fun searchAnimeNextPageSelector(): String? = null
+    // JS, el filtrado se replica aquí en Kotlin.
 
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
-        val request = searchAnimeRequest(page, query, filters)
-        val document = client.newCall(request).execute().asJsoup()
+        val document = client.get("$baseUrl/lista-animes/", headers).useAsJsoup()
 
-        val source = filters.filterIsInstance<SourceFilter>().firstOrNull()?.getValue().orEmpty()
-        val status = filters.filterIsInstance<StatusFilter>().firstOrNull()?.getValue().orEmpty()
-        val type = filters.filterIsInstance<TypeFilter>().firstOrNull()?.getValue().orEmpty()
+        val source = filters.firstInstanceOrNull<SourceFilter>()?.getValue().orEmpty()
+        val status = filters.firstInstanceOrNull<StatusFilter>()?.getValue().orEmpty()
+        val type = filters.firstInstanceOrNull<TypeFilter>()?.getValue().orEmpty()
 
         val normQuery = query.normalizeForCompare()
         val normSource = source.normalizeForCompare()
         val normStatus = status.normalizeForCompare()
         val normType = type.normalizeForCompare()
 
-        val animes = document.select(searchAnimeSelector()).filter { element ->
+        val animes = document.select(CATALOG_SELECTOR).filter { element ->
             val name = element.attr("data-name").normalizeForCompare()
             val fuente = element.attr("data-fuente").normalizeForCompare()
             val estado = element.attr("data-estado").normalizeForCompare()
@@ -122,7 +112,7 @@ class BeatZAnime :
             val matchType = normType.isEmpty() || tipo == normType
 
             matchQuery && matchSource && matchStatus && matchType
-        }.map { searchAnimeFromElement(it) }
+        }.mapNotNull(::catalogAnime)
 
         return AnimesPage(animes, false)
     }
@@ -141,9 +131,22 @@ class BeatZAnime :
         TypeFilter(),
     )
 
-    // =========================== Anime Details ============================
+    // ======================= Anime Details / Episodes =====================
 
-    override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        val document = client.get(getAnimeUrl(anime), headers).useAsJsoup()
+        return SAnimeUpdate(
+            anime = if (fetchDetails) applyDetails(anime, document) else anime,
+            episodes = if (fetchEpisodes) parseEpisodes(document) else episodes,
+        )
+    }
+
+    private fun applyDetails(anime: SAnime, document: Document): SAnime = anime.apply {
         title = document.selectFirst("h1")!!.text()
         thumbnail_url = document.selectFirst(".row > div > img")?.imgAttr()
         genre = document.selectFirst("p.post-text span:has(b:contains(Generos))")?.ownText()
@@ -166,15 +169,7 @@ class BeatZAnime :
         else -> SAnime.UNKNOWN
     }
 
-    // ============================== Episodes ==============================
-
-    override fun episodeListSelector(): String = throw UnsupportedOperationException()
-
-    override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
-
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val document = response.asJsoup()
-
+    private suspend fun parseEpisodes(document: Document): List<SEpisode> {
         // Se recolectan primero todos los archivos crudos durante la
         // recursión (sin construir SEpisode todavía), porque
         // sortBySeasonAndEpisodeDescending necesita la lista completa de una
@@ -193,58 +188,7 @@ class BeatZAnime :
 
         val basePath = "/" + folderUrl.toHttpUrl().pathSegments.joinToString("/")
 
-        fun traverseFolder(path: String, relativePath: String, recursionDepth: Int = 0) {
-            if (recursionDepth == 2) return
-
-            val apiHeaders = headersBuilder().apply {
-                add("Accept", "application/json, text/plain, */*")
-                add("Host", indexHost)
-                add(
-                    "Referer",
-                    indexHttpUrl.newBuilder()
-                        .addPathSegments(path.removePrefix("/"))
-                        .build()
-                        .toString(),
-                )
-            }.build()
-
-            val apiUrl = indexHttpUrl.newBuilder().apply {
-                addPathSegment("api")
-                addPathSegment("fs")
-                addPathSegment("list")
-            }.build()
-
-            val jsonBody = """{"path":"${path.replace("\"", "\\\"")}","password":"","page":1,"per_page":0,"refresh":false}"""
-                .toRequestBody("application/json".toMediaType())
-
-            val request = Request.Builder()
-                .url(apiUrl)
-                .headers(apiHeaders)
-                .post(jsonBody)
-                .build()
-
-            val data = client.newCall(request).execute().parseAs<IndexResponseDto>()
-
-            data.data.content.forEach { item ->
-                if (item.is_dir) {
-                    traverseFolder("$path/${item.name}", item.name, recursionDepth + 1)
-                } else {
-                    val fileExt = item.name.substringAfterLast(".")
-                    if (!SUPPORTED_FORMATS.any { it.equals(fileExt, true) }) return@forEach
-
-                    rawFiles.add(
-                        RawFileEntry(
-                            name = item.name,
-                            url = "$path/${item.name}",
-                            relativePath = relativePath,
-                            sizeLabel = item.size.formatBytes(),
-                        ),
-                    )
-                }
-            }
-        }
-
-        traverseFolder(basePath, "")
+        traverseFolder(basePath, "", 0, rawFiles)
 
         return FilenameUtils.sortBySeasonAndEpisodeDescending(rawFiles, { it.name }, showFilename)
             .map { seasoned ->
@@ -258,6 +202,56 @@ class BeatZAnime :
                     }.joinToString(" • ")
                 }
             }
+    }
+
+    private suspend fun traverseFolder(
+        path: String,
+        relativePath: String,
+        recursionDepth: Int,
+        rawFiles: MutableList<RawFileEntry>,
+    ) {
+        if (recursionDepth == 2) return
+
+        val apiHeaders = headersBuilder().apply {
+            add("Accept", "application/json, text/plain, */*")
+            add("Host", indexHost)
+            add(
+                "Referer",
+                indexHttpUrl.newBuilder()
+                    .addPathSegments(path.removePrefix("/"))
+                    .build()
+                    .toString(),
+            )
+        }.build()
+
+        val apiUrl = indexHttpUrl.newBuilder().apply {
+            addPathSegment("api")
+            addPathSegment("fs")
+            addPathSegment("list")
+        }.build()
+
+        val jsonBody = """{"path":"${path.replace("\"", "\\\"")}","password":"","page":1,"per_page":0,"refresh":false}"""
+            .toRequestBody("application/json".toMediaType())
+
+        val data = client.post(apiUrl, apiHeaders, jsonBody).parseAs<IndexResponseDto>()
+
+        data.data.content.forEach { item ->
+            if (item.is_dir) {
+                traverseFolder("$path/${item.name}", item.name, recursionDepth + 1, rawFiles)
+            } else {
+                val fileExt = item.name.substringAfterLast(".")
+                if (!SUPPORTED_FORMATS.any { it.equals(fileExt, true) }) return@forEach
+
+                rawFiles.add(
+                    RawFileEntry(
+                        name = item.name,
+                        url = "$path/${item.name}",
+                        relativePath = relativePath,
+                        sizeLabel = item.size.formatBytes(),
+                    ),
+                )
+            }
+        }
     }
 
     // Item crudo recolectado durante traverseFolder, antes de resolver su
@@ -307,9 +301,9 @@ class BeatZAnime :
         )
     }
 
-    // ============================ Video Links =============================
+    // ============================== Hosters ===============================
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val encodedPath = episode.url.split("/").joinToString("/") { segment ->
             java.net.URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
         }
@@ -325,14 +319,8 @@ class BeatZAnime :
             add("Referer", indexHttpUrl.newBuilder().addPathSegments(refererPath.removePrefix("/")).build().toString())
         }.build()
 
-        return listOf(Video(url, "Video", url, videoHeaders))
+        return listOf(Video(videoUrl = url, videoTitle = "Video", headers = videoHeaders)).toHosterList()
     }
-
-    override fun videoListSelector() = throw UnsupportedOperationException()
-
-    override fun videoFromElement(element: Element) = throw UnsupportedOperationException()
-
-    override fun videoUrlParse(response: okhttp3.Response) = throw UnsupportedOperationException()
 
     // ============================= Utilities ==============================
 
@@ -344,5 +332,6 @@ class BeatZAnime :
 
     companion object {
         private val SUPPORTED_FORMATS = listOf("mp4", "mkv")
+        private const val CATALOG_SELECTOR = "div.anime-card"
     }
 }

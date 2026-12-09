@@ -6,11 +6,9 @@ plugins {
 
 yuzono {
     name = "Vampir no Fansub"
-    // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
-    className = "VampirNoFansub"
-    versionCode = 4
+    versionCode = 5
     contentWarning = ContentWarning.SAFE
-    libVersion = "14"
+    libVersion = "16"
 
     source {
         lang = "es"

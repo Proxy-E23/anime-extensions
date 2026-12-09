@@ -9,25 +9,26 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
-import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import okhttp3.Request
-import okhttp3.Response
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-class CollectedNotesSrc :
-    AnimeHttpLegacySource(),
+@Source
+abstract class CollectedNotesSrc :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "Collected Notes"
-    override val baseUrl = "https://collectednotes.com"
-    override val lang = "all"
     override val supportsLatest = false
 
     private val json = Json {
@@ -44,9 +45,6 @@ class CollectedNotesSrc :
     private var cachedAnimes: List<SAnime>? = null
 
     // ============================== Popular ===============================
-
-    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         cachedAnimes?.let { return AnimesPage(it, false) }
@@ -85,15 +83,7 @@ class CollectedNotesSrc :
         return AnimesPage(animeList, false)
     }
 
-    // ============================== Latest ===============================
-
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     // ============================== Search ===============================
-
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException()
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 
     override suspend fun getSearchAnime(
         page: Int,
@@ -170,30 +160,41 @@ class CollectedNotesSrc :
 
     private class AddNameFilter : AnimeFilter.Text("Nombre del fansub (opcional)")
 
-    // =========================== Anime Details ============================
+    // ======================= Anime Details / Episodes =====================
 
-    override fun animeDetailsRequest(anime: SAnime): Request {
+    // La url interna es "sitePath::notePath": la del webview se arma con ambas partes.
+    override fun getAnimeUrl(anime: SAnime): String {
         val parts = anime.url.split("::", limit = 2)
-        val sitePath = parts[0]
-        val notePath = parts[1]
-        return GET("$baseUrl/$sitePath/$notePath")
+        return "$baseUrl/${parts[0]}/${parts.getOrElse(1) { "" }}"
     }
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime = anime
 
-    // ============================== Episodes ==============================
+    // Los datos de la entrada ya vienen completos del listado (título, portada,
+    // descripción y estado), así que los detalles se devuelven tal cual y solo se
+    // resuelven los episodios.
 
-    override fun episodeListRequest(anime: SAnime): Request = throw UnsupportedOperationException()
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> {
         val parts = anime.url.split("::", limit = 2)
         val sitePath = parts[0]
         val notePath = parts[1]
 
-        val responseBody = client.newCall(GET("$baseUrl/$sitePath/$notePath.json")).execute().body.string()
+        val responseBody = client.get("$baseUrl/$sitePath/$notePath.json", headers).use { it.body.string() }
         val note = json.decodeFromString<CNNoteResponse>(responseBody).note
 
+        return withContext(Dispatchers.IO) { buildEpisodes(note) }
+    }
+
+    // Bloqueante (consulta Drive): se llama desde Dispatchers.IO.
+    private fun buildEpisodes(note: CNNote): List<SEpisode> {
         val episodes = mutableListOf<SEpisode>()
         val fallbackDate = runCatching {
             dateFormat.parse(note.updated_at)?.time ?: 0L
@@ -257,16 +258,15 @@ class CollectedNotesSrc :
         return episodes.sortedByDescending { it.episode_number }
     }
 
-    // ============================ Video Links =============================
+    // ============================== Hosters ===============================
 
-    override fun videoListRequest(episode: SEpisode): Request = throw UnsupportedOperationException()
-    override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
-
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val fileId = DRIVE_FILE_ID_REGEX.find(episode.url)?.groupValues?.get(1)
             ?: DRIVE_UC_ID_REGEX.find(episode.url)?.groupValues?.get(1)
             ?: throw Exception("No se pudo extraer el ID del archivo de Drive")
-        return GoogleDriveExtractor(client, headers).videosFromUrl(fileId)
+        return withContext(Dispatchers.IO) {
+            GoogleDriveExtractor(client, headers).videosFromUrl(fileId).toHosterList()
+        }
     }
 
     // ============================= Utilities ==============================
@@ -280,14 +280,14 @@ class CollectedNotesSrc :
         else -> ""
     }
 
-    private fun fetchAllNotes(sitePath: String): List<CNNote> {
+    private suspend fun fetchAllNotes(sitePath: String): List<CNNote> {
         val allNotes = mutableListOf<CNNote>()
         val seenIds = mutableSetOf<Int>()
         var page = 1
 
         while (true) {
             val url = if (page == 1) "$baseUrl/$sitePath.json" else "$baseUrl/$sitePath.json?page=$page"
-            val responseBody = client.newCall(GET(url)).execute().body.string()
+            val responseBody = client.get(url, headers).use { it.body.string() }
             val siteResponse = json.decodeFromString<CNSiteResponse>(responseBody)
 
             val newNotes = siteResponse.notes.filter { it.id !in seenIds }

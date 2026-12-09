@@ -8,31 +8,33 @@ import aniyomi.lib.megaextractor.MegaLink
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.useAsJsoup
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import okhttp3.Request
-import okhttp3.Response
+import kotlinx.coroutines.withContext
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
-class FallenSubs :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class FallenSubs :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "FallenSubs"
-    override val baseUrl = "https://www.fallensubs.com"
-    override val lang = "es"
     override val supportsLatest = true
 
     private val forumUrl = "$baseUrl/forum"
@@ -48,7 +50,7 @@ class FallenSubs :
     // necesitamos (portada, sinopsis, tabla de descargas).
 
     // ============================ Caché de portadas ============================
-    // Portadas buenas (sacadas del topic en getAnimeDetails), guardadas en SharedPreferences
+    // Portadas buenas (sacadas del topic al abrir los detalles), guardadas en SharedPreferences
     // para que sobrevivan a cierres de la app. Sustituyen a la miniatura mala/pequeña de
     // action=series en cualquier listado (Populares, Búsqueda, Recientes).
     private val thumbnailPrefs by lazy {
@@ -74,7 +76,9 @@ class FallenSubs :
         val resolved = pending.map { anime ->
             async {
                 anime.url to try {
-                    getAnimeDetails(anime).thumbnail_url
+                    val thumbnail = parseDetails(fetchDocument(anime)).thumbnail_url
+                    if (!thumbnail.isNullOrBlank()) cacheThumbnail(anime.url, thumbnail)
+                    thumbnail
                 } catch (_: Exception) {
                     null
                 }
@@ -96,19 +100,20 @@ class FallenSubs :
     // resolveMissingThumbnails cada vez que se vuelve a ver la misma página.
     private val popularPageCache = mutableMapOf<Int, AnimesPage>()
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$forumUrl/index.php?action=series", headers)
+    // Índice completo de series (action=series), compartido por Populares y Búsqueda.
+    private suspend fun getCatalog(): List<SAnime> = popularCache ?: run {
+        val document = client.get("$forumUrl/index.php?action=series", headers).useAsJsoup()
+        val list = document.select("ul#portfolio-list li")
+            .map { catalogAnimeFromElement(it) }
+            .filter { it.url.isNotBlank() }
+        popularCache = list
+        list
+    }
 
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         popularPageCache[page]?.let { return it }
 
-        val all = popularCache ?: run {
-            val document = client.newCall(popularAnimeRequest(1)).execute().asJsoup()
-            val list = document.select(popularAnimeSelector())
-                .map { popularAnimeFromElement(it) }
-                .filter { it.url.isNotBlank() }
-            popularCache = list
-            list
-        }
+        val all = getCatalog()
 
         val fromIndex = (page - 1) * PAGE_SIZE
         if (fromIndex >= all.size) return AnimesPage(emptyList(), false).also { popularPageCache[page] = it }
@@ -118,9 +123,7 @@ class FallenSubs :
         return AnimesPage(pageItems, hasNext).also { popularPageCache[page] = it }
     }
 
-    override fun popularAnimeSelector(): String = "ul#portfolio-list li"
-
-    override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
+    private fun catalogAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
         val posterLink = element.selectFirst("a[href*=verficha]")
         // El link de "Descarga" va directo al topic; lo usamos en vez de "Ficha" para no
         // depender de esa página intermedia.
@@ -133,11 +136,6 @@ class FallenSubs :
             ?: ""
         thumbnail_url = getCachedThumbnail(url) ?: posterLink?.selectFirst("img")?.attr("src")?.ifBlank { null }
     }
-
-    override fun popularAnimeNextPageSelector(): String? = null
-
-    // Requerido por la clase base; getPopularAnime maneja la paginación real.
-    override fun popularAnimeParse(response: Response): AnimesPage = AnimesPage(response.asJsoup().select(popularAnimeSelector()).map { popularAnimeFromElement(it) }, false)
 
     // =============================== Latest =================================
     // La home publica un artículo por episodio cuyo link de "Descarga Directa" a veces
@@ -156,14 +154,12 @@ class FallenSubs :
     // cada página, para no volver a descargar cada topic al re-visitar Recientes.
     private val latestPageCache = mutableMapOf<Int, AnimesPage>()
 
-    override fun latestUpdatesRequest(page: Int): Request = GET("$forumUrl/index.php?board=5.0", headers)
-
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
         latestPageCache[page]?.let { return it }
 
         val all = latestCache ?: run {
-            val currentDoc = client.newCall(GET("$forumUrl/index.php?board=5.0", headers)).execute().asJsoup()
-            val finishedDoc = client.newCall(GET("$forumUrl/index.php?board=4.0", headers)).execute().asJsoup()
+            val currentDoc = client.get("$forumUrl/index.php?board=5.0", headers).useAsJsoup()
+            val finishedDoc = client.get("$forumUrl/index.php?board=4.0", headers).useAsJsoup()
             val list = (parseBoardTopics(currentDoc) + parseBoardTopics(finishedDoc))
                 .sortedByDescending { it.second }
                 .map { it.first }
@@ -183,16 +179,16 @@ class FallenSubs :
     // Resuelve en paralelo la fecha de "Última Modificación" de cada tema del bloque y
     // reordena de más reciente a más antiguo (sin fecha o con error -> al final). De paso,
     // ya que se descarga el Document completo, también resuelve y cachea la portada si falta
-    // (reusa animeDetailsParse en vez de hacer una segunda petición aparte).
+    // (reusa parseDetails en vez de hacer una segunda petición aparte).
     private suspend fun resolveAndReorderByLastEdit(page: List<SAnime>): List<SAnime> = coroutineScope {
         val resolved = page.map { anime ->
             async {
                 try {
-                    val document = client.newCall(GET("$baseUrl${anime.url}", headers)).execute().asJsoup()
+                    val document = fetchDocument(anime)
                     val editedAt = parseSpanishDate(document.selectFirst("div.modified")?.text().orEmpty())
 
                     if (anime.thumbnail_url.isNullOrBlank()) {
-                        val details = animeDetailsParse(document)
+                        val details = parseDetails(document)
                         if (!details.thumbnail_url.isNullOrBlank()) {
                             cacheThumbnail(anime.url, details.thumbnail_url!!)
                             anime.thumbnail_url = details.thumbnail_url
@@ -234,33 +230,9 @@ class FallenSubs :
         return calendar.timeInMillis
     }
 
-    // Requeridos por la clase base; getLatestUpdates maneja la combinación real de boards.
-    override fun latestUpdatesSelector(): String = "table.table_grid td.subject span.subject-title a[href*=topic]"
-
-    override fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create().apply {
-        url = element.attr("href").removePrefix(baseUrl)
-        title = element.text().trim()
-        thumbnail_url = getCachedThumbnail(url)
-    }
-
-    override fun latestUpdatesNextPageSelector(): String? = null
-
-    override fun latestUpdatesParse(response: Response): AnimesPage = AnimesPage(
-        response.asJsoup().select(latestUpdatesSelector())
-            .map { latestUpdatesFromElement(it) }
-            .distinctBy { it.url },
-        false,
-    )
-
     // =============================== Search ==================================
     // El buscador del foro requiere sesión/token para scraping cómodo; filtramos en memoria
     // sobre el listado completo de Populares (el catálogo total es de tamaño moderado).
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = popularAnimeRequest(page)
-
-    override fun searchAnimeSelector(): String = popularAnimeSelector()
-    override fun searchAnimeFromElement(element: Element): SAnime = popularAnimeFromElement(element)
-    override fun searchAnimeNextPageSelector(): String? = null
-
     // Clave "query|page": evita mezclar resultados entre búsquedas distintas.
     private val searchPageCache = mutableMapOf<String, AnimesPage>()
 
@@ -268,14 +240,7 @@ class FallenSubs :
         val cacheKey = "$query|$page"
         searchPageCache[cacheKey]?.let { return it }
 
-        val all = popularCache ?: run {
-            val document = client.newCall(popularAnimeRequest(1)).execute().asJsoup()
-            val list = document.select(popularAnimeSelector())
-                .map { popularAnimeFromElement(it) }
-                .filter { it.url.isNotBlank() }
-            popularCache = list
-            list
-        }
+        val all = getCatalog()
 
         val filtered = if (query.isBlank()) all else all.filter { it.title.contains(query, ignoreCase = true) }
 
@@ -287,21 +252,37 @@ class FallenSubs :
         return AnimesPage(pageItems, hasNext).also { searchPageCache[cacheKey] = it }
     }
 
-    // Requerido por la clase base; getSearchAnime maneja el filtrado real.
-    override fun searchAnimeParse(response: Response): AnimesPage = popularAnimeParse(response)
+    // ======================= Anime Details / Episodes =========================
+    // La página del topic se descarga una sola vez y se comparte entre detalles y
+    // episodios. Hace falta la url del anime para cachear su portada de forma persistente.
+    private suspend fun fetchDocument(anime: SAnime): Document = client.get(getAnimeUrl(anime), headers).useAsJsoup()
 
-    // ============================ Anime Details ==============================
-    // Se sobreescribe getAnimeDetails (no solo animeDetailsParse) para tener la url del
-    // anime y así cachear su portada de forma persistente.
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
-        val document = client.newCall(animeDetailsRequest(anime)).execute().asJsoup()
-        val details = animeDetailsParse(document)
-        val thumbnail = details.thumbnail_url
-        if (!thumbnail.isNullOrBlank()) cacheThumbnail(anime.url, thumbnail)
-        return details
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        val document = fetchDocument(anime)
+        return SAnimeUpdate(
+            anime = if (fetchDetails) applyDetails(anime, document) else anime,
+            episodes = if (fetchEpisodes) withContext(Dispatchers.IO) { parseEpisodes(document) } else episodes,
+        )
     }
 
-    override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
+    private fun applyDetails(anime: SAnime, document: Document): SAnime {
+        val details = parseDetails(document)
+        val thumbnail = details.thumbnail_url
+        if (!thumbnail.isNullOrBlank()) cacheThumbnail(anime.url, thumbnail)
+        return anime.apply {
+            title = details.title
+            thumbnail_url = details.thumbnail_url
+            description = details.description
+            status = details.status
+        }
+    }
+
+    private fun parseDetails(document: Document): SAnime = SAnime.create().apply {
         title = document.selectFirst("h5 a[rel=nofollow]")?.text()?.trim() ?: ""
         // SMF marca con "bbc_img" la imagen insertada por el staff en el post; sin eso, un
         // simple selectFirst("img") podría agarrar un ícono de hoster o banner decorativo.
@@ -330,13 +311,10 @@ class FallenSubs :
     // (1 episodio) o a una carpeta/"Batch" (se expande en 1 episodio por archivo de video).
     //
     // La URL de cada SEpisode codifica 3 datos separados por "|" (link de Mega original,
-    // handle del nodo, nombre) para no tener que re-listar la carpeta en getVideoList.
-    override fun episodeListSelector(): String = "table.bbc_table"
-
-    override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
-
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val document = response.asJsoup()
+    // handle del nodo, nombre) para no tener que re-listar la carpeta en fetchHosterList.
+    //
+    // Bloqueante (lista carpetas de Mega): se llama desde Dispatchers.IO.
+    private fun parseEpisodes(document: Document): List<SEpisode> {
         // "Tipo: Movie" / "Tipo: Serie de TV" -- se usa como fallback de
         // nombre cuando una fila no tiene ningún texto identificable (ni
         // columna de etiqueta, ni palabra clave en la fila), en vez de un
@@ -353,7 +331,7 @@ class FallenSubs :
         // los UNKNOWN y ordenar bien los especiales con/sin número.
         val rawEntries = mutableListOf<RawEpisodeEntry>()
 
-        document.select(episodeListSelector()).forEach { table ->
+        document.select("table.bbc_table").forEach { table ->
             val allRows = table.select("tr")
             val firstRow = allRows.firstOrNull() ?: return@forEach
             // Algunas tablas no tienen fila de encabezado separada -- la
@@ -543,11 +521,10 @@ class FallenSubs :
     }
 
     // ============================ Video Links ===============================
-    override fun videoListSelector(): String = throw UnsupportedOperationException()
-    override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
-    override fun videoUrlParse(response: okhttp3.Response): String = throw UnsupportedOperationException()
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) { resolveVideos(episode).toHosterList() }
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    // Bloqueante: se llama desde Dispatchers.IO.
+    private fun resolveVideos(episode: SEpisode): List<Video> {
         if (episode.url.isBlank()) throw Exception("URL de Mega no encontrada para este episodio.")
         val data = decodeEpisodeUrl(episode.url)
 

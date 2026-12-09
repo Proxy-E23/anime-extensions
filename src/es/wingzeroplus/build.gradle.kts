@@ -6,11 +6,9 @@ plugins {
 
 yuzono {
     name = "Wing Zero Plus"
-    // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
-    className = "WingZeroPlus"
-    versionCode = 17
+    versionCode = 18
     contentWarning = ContentWarning.SAFE
-    libVersion = "14"
+    libVersion = "16"
 
     source {
         lang = "es"

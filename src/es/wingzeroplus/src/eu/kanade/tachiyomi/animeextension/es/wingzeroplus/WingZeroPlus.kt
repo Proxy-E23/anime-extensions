@@ -7,33 +7,33 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
-import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.useAsJsoup
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.Request
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.io.IOException
 
-class WingZeroPlus :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class WingZeroPlus :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "Wing Zero Plus"
-    override val baseUrl = "https://plus.wing-zero-network.org"
-    override val lang = "es"
     override val supportsLatest = true
 
     private val gdExtractor by lazy { GoogleDriveExtractor(client, headers) }
@@ -43,57 +43,37 @@ class WingZeroPlus :
     private val showFilename: Boolean
         get() = WingZeroPlusPreferences.showFilename(preferences)
 
-    // ============================== Popular ===============================
+    // ============================== Utilidades ============================
 
-    // El sitio pagina "series" de más antiguo a más reciente. Para mostrar lo más
-    // nuevo primero, pedimos el total de páginas una vez y navegamos en reversa.
-    // Se cachea porque no cambia dentro de la misma sesión de la extensión.
-    private var popularTotalPages: Int? = null
+    // Selector común de las tarjetas de serie/película (Populares y Búsqueda).
+    private val animeSelector = "div#tm-right-section div.uk-grid div.uk-margin-bottom"
 
-    // Cachea cada página real ya parseada (clave = número de página real) para no
-    // repetir la petición HTTP si el usuario navega hacia atrás en el mismo scroll.
-    private val popularPageCache = mutableMapOf<Int, List<SAnime>>()
-
-    override fun popularAnimeRequest(page: Int): Request {
-        // No se usa: la lógica real vive en getPopularAnime. Se mantiene por
-        // compatibilidad con la clase abstracta.
-        return GET("$baseUrl/series?p=$page", headers)
+    private fun animeFromElement(element: Element): SAnime? {
+        val anchor = element.selectFirst("a.uk-position-cover") ?: return null
+        val animeUrl = anchor.attr("href").removePrefix(baseUrl)
+        if (animeUrl.isBlank()) return null
+        return SAnime.create().apply {
+            url = animeUrl
+            thumbnail_url = element.selectFirst("img")?.attr("src")
+            title = element.selectFirst("h5.uk-panel-title")?.text() ?: ""
+        }
     }
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage {
-        // Si no conocemos el total de páginas todavía, lo obtenemos pidiendo la
-        // página 1 del sitio y leyendo su paginador.
-        val totalPages = popularTotalPages ?: run {
-            val firstDocument = getDocumentWithRetry("$baseUrl/series?p=1")
-            val total = parseLastPageNumber(firstDocument)
-            popularTotalPages = total
-            // La página 1 del sitio es la más antigua, que corresponde al último
-            // "page" que pedirá Aniyomi: la cacheamos ya parseada para no repetirla.
-            popularPageCache[1] = firstDocument.select(popularAnimeSelector())
-                .filter { el -> el.selectFirst("a.uk-position-cover") != null }
-                .map { el -> popularAnimeFromElement(el) }
-                .filter { it.url.isNotBlank() }
-            total
+    private fun parseAnimeList(document: Document): List<SAnime> = document.select(animeSelector).mapNotNull(::animeFromElement)
+
+    // Reintenta ante fallos de conexión transitorios (p. ej. errores de HTTP/2)
+    // antes de rendirse.
+    private suspend fun getDocumentWithRetry(url: String, maxAttempts: Int = 3): Document {
+        var lastError: IOException? = null
+        for (attempt in 0 until maxAttempts) {
+            try {
+                return client.get(url, headers).useAsJsoup()
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt < maxAttempts - 1) delay(500L * (attempt + 1))
+            }
         }
-
-        // Traducimos la página que pide Aniyomi a la página real del sitio,
-        // recorrida de más reciente a más antigua.
-        val realPage = totalPages - page + 1
-        if (realPage < 1) return AnimesPage(emptyList(), false)
-
-        val animesInSiteOrder = popularPageCache.getOrPut(realPage) {
-            val document = getDocumentWithRetry("$baseUrl/series?p=$realPage")
-            document.select(popularAnimeSelector())
-                .filter { el -> el.selectFirst("a.uk-position-cover") != null }
-                .map { el -> popularAnimeFromElement(el) }
-                .filter { it.url.isNotBlank() }
-        }
-
-        // Dentro de cada página, más nuevo arriba, más viejo abajo.
-        val animes = animesInSiteOrder.reversed()
-
-        val hasNext = page < totalPages
-        return AnimesPage(animes, hasNext)
+        throw IOException("No se pudo completar la petición a $url", lastError)
     }
 
     // Lee el número de la última página del paginador de UIkit, p. ej.:
@@ -107,42 +87,43 @@ class WingZeroPlus :
         return maxOf(activePage, maxFromLinks)
     }
 
-    // Reintenta ante fallos de conexión transitorios (p. ej. errores de HTTP/2)
-    // antes de rendirse.
-    private suspend fun getDocumentWithRetry(url: String, maxAttempts: Int = 3): Document {
-        var lastError: IOException? = null
-        for (attempt in 0 until maxAttempts) {
-            try {
-                return client.newCall(GET(url, headers)).execute().asJsoup()
-            } catch (e: IOException) {
-                lastError = e
-                if (attempt < maxAttempts - 1) delay(500L * (attempt + 1))
-            }
+    // ============================== Popular ===============================
+
+    // El sitio pagina "series" de más antiguo a más reciente. Para mostrar lo más
+    // nuevo primero, pedimos el total de páginas una vez y navegamos en reversa.
+    // Se cachea porque no cambia dentro de la misma sesión de la extensión.
+    private var popularTotalPages: Int? = null
+
+    // Cachea cada página real ya parseada (clave = número de página real) para no
+    // repetir la petición HTTP si el usuario navega hacia atrás en el mismo scroll.
+    private val popularPageCache = mutableMapOf<Int, List<SAnime>>()
+
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
+        // Si no conocemos el total de páginas todavía, lo obtenemos pidiendo la
+        // página 1 del sitio y leyendo su paginador.
+        val totalPages = popularTotalPages ?: run {
+            val firstDocument = getDocumentWithRetry("$baseUrl/series?p=1")
+            val total = parseLastPageNumber(firstDocument)
+            popularTotalPages = total
+            // La página 1 del sitio es la más antigua, que corresponde al último
+            // "page" que pedirá Aniyomi: la cacheamos ya parseada para no repetirla.
+            popularPageCache[1] = parseAnimeList(firstDocument)
+            total
         }
-        throw IOException("No se pudo completar la petición a $url", lastError)
-    }
 
-    override fun popularAnimeSelector(): String = "div#tm-right-section div.uk-grid div.uk-margin-bottom"
+        // Traducimos la página que pide Aniyomi a la página real del sitio,
+        // recorrida de más reciente a más antigua.
+        val realPage = totalPages - page + 1
+        if (realPage < 1) return AnimesPage(emptyList(), false)
 
-    override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
-        val anchor = element.selectFirst("a.uk-position-cover") ?: return@apply
-        url = anchor.attr("href").removePrefix(baseUrl)
-        thumbnail_url = element.selectFirst("img")?.attr("src")
-        title = element.selectFirst("h5.uk-panel-title")?.text() ?: ""
-    }
+        val animesInSiteOrder = popularPageCache.getOrPut(realPage) {
+            parseAnimeList(getDocumentWithRetry("$baseUrl/series?p=$realPage"))
+        }
 
-    // Evitamos :has() por compatibilidad con versiones viejas de Jsoup; en su lugar
-    // sobreescribimos popularAnimeParse y detectamos la siguiente página manualmente.
-    override fun popularAnimeNextPageSelector(): String? = null
+        // Dentro de cada página, más nuevo arriba, más viejo abajo.
+        val animes = animesInSiteOrder.reversed()
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
-        // No se usa: getPopularAnime maneja el flujo directamente.
-        val document = response.asJsoup()
-        val animes = document.select(popularAnimeSelector())
-            .filter { el -> el.selectFirst("a.uk-position-cover") != null }
-            .map { el -> popularAnimeFromElement(el) }
-            .filter { it.url.isNotBlank() }
-        val hasNext = document.select("ul.uk-pagination li.uk-disabled a[href]").isNotEmpty()
+        val hasNext = page < totalPages
         return AnimesPage(animes, hasNext)
     }
 
@@ -154,59 +135,38 @@ class WingZeroPlus :
     // repetir la petición a la home dentro de la misma sesión.
     private var latestAnimesCache: List<SAnime>? = null
 
+    // La home también tiene "Películas recientes" con la misma clase contenedora, así que
+    // distinguimos por la presencia de <p id="episode"> (las películas no lo tienen).
+    private val latestSelector = "div#tm-right-section div.uk-grid div.uk-width-1-3.uk-margin-bottom"
+
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
         latestAnimesCache?.let { return AnimesPage(it, false) }
 
         val document = getDocumentWithRetry(baseUrl)
-        val animes = document.select(latestUpdatesSelector())
+        val animes = document.select(latestSelector)
             .filter { el -> el.selectFirst("p#episode") != null } // descarta "Películas recientes"
-            .map { el -> latestUpdatesFromElement(el) }
-            .filter { it.url.isNotBlank() }
+            .mapNotNull(::latestAnimeFromElement)
             .distinctBy { it.url }
 
         latestAnimesCache = animes
         return AnimesPage(animes, false)
     }
 
-    override fun latestUpdatesRequest(page: Int): Request = GET(baseUrl, headers)
-
-    // La home también tiene "Películas recientes" con la misma clase contenedora, así que
-    // distinguimos por la presencia de <p id="episode"> (las películas no lo tienen).
-    override fun latestUpdatesSelector(): String = "div#tm-right-section div.uk-grid div.uk-width-1-3.uk-margin-bottom"
-
     // Cada tarjeta tiene dos <a class="uk-position-cover">: una al episodio y otra a la
     // serie. Nos interesa la de la serie para el listado de "Recientes".
-    override fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create().apply {
+    private fun latestAnimeFromElement(element: Element): SAnime? {
         val animeAnchor = element.select("a.uk-position-cover")
             .firstOrNull { !it.attr("href").contains("watch=1") }
-        url = animeAnchor?.attr("href")?.removePrefix(baseUrl) ?: ""
-        thumbnail_url = element.selectFirst("img")?.attr("src")
-        title = element.selectFirst("h5.uk-panel-title")?.text()?.trim() ?: ""
-    }
-
-    override fun latestUpdatesNextPageSelector(): String? = null
-
-    override fun latestUpdatesParse(response: Response): AnimesPage {
-        // No se usa: getLatestUpdates maneja el flujo directamente (incluyendo caché).
-        val document = response.asJsoup()
-        val animes = document.select(latestUpdatesSelector())
-            .filter { el -> el.selectFirst("p#episode") != null } // descarta "Películas recientes"
-            .map { el -> latestUpdatesFromElement(el) }
-            .filter { it.url.isNotBlank() }
-            .distinctBy { it.url }
-        return AnimesPage(animes, false)
+        val animeUrl = animeAnchor?.attr("href")?.removePrefix(baseUrl).orEmpty()
+        if (animeUrl.isBlank()) return null
+        return SAnime.create().apply {
+            url = animeUrl
+            thumbnail_url = element.selectFirst("img")?.attr("src")
+            title = element.selectFirst("h5.uk-panel-title")?.text()?.trim() ?: ""
+        }
     }
 
     // =============================== Search ===============================
-
-    override fun searchAnimeSelector(): String = popularAnimeSelector()
-    override fun searchAnimeFromElement(element: Element): SAnime = popularAnimeFromElement(element)
-    override fun searchAnimeNextPageSelector(): String? = null
-
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        // No se usa: getSearchAnime maneja el flujo directamente.
-        return popularAnimeParse(response)
-    }
 
     // Cachés de las opciones de año/género leídas del <select> real de la web, separadas
     // por tipo de contenido porque /series y /movies tienen listas distintas. Se cargan en
@@ -250,8 +210,7 @@ class WingZeroPlus :
         scope.launch {
             try {
                 val path = if (isMovie) "movies" else "series"
-                val response = client.newCall(GET("$baseUrl/$path", headers)).execute()
-                val document = response.asJsoup()
+                val document = client.get("$baseUrl/$path", headers).useAsJsoup()
 
                 fun parseSelectOptions(selectName: String): List<Pair<String, String>> {
                     val select = document.selectFirst("select[name=$selectName]") ?: return emptyList()
@@ -296,21 +255,17 @@ class WingZeroPlus :
         val result = mutableListOf<SAnime>()
         for (realPage in totalPages downTo 1) {
             val document = if (realPage == 1) firstDocument else getDocumentWithRetry(buildUrl(realPage))
-            result += document.select(searchAnimeSelector())
-                .filter { el -> el.selectFirst("a.uk-position-cover") != null }
-                .map { el -> searchAnimeFromElement(el) }
-                .filter { it.url.isNotBlank() }
-                .reversed()
+            result += parseAnimeList(document).reversed()
         }
         return result
     }
 
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
-        val typeFilter = filters.find { it is TypeFilter } as? TypeFilter
+        val typeFilter = filters.firstInstanceOrNull<TypeFilter>()
         val typeValue = typeFilter?.toUriPart() ?: "all"
 
-        val genreValue = (filters.find { it is GenreFilter } as? GenreFilter)?.toUriPart()
-        val yearValue = (filters.find { it is YearFilter } as? YearFilter)?.toUriPart()
+        val genreValue = filters.firstInstanceOrNull<GenreFilter>()?.toUriPart()
+        val yearValue = filters.firstInstanceOrNull<YearFilter>()?.toUriPart()
         val hasActiveFilters = query.isNotBlank() || !genreValue.isNullOrBlank() || !yearValue.isNullOrBlank()
 
         // Dispara en segundo plano la carga de género/año de Películas, por si el usuario
@@ -328,10 +283,7 @@ class WingZeroPlus :
         // sitio y, en la primera página, agregamos también todas las películas existentes.
         if (typeValue == "all" && !hasActiveFilters) {
             val seriesDocument = getDocumentWithRetry("$baseUrl/series?p=$page")
-            val seriesResults = seriesDocument.select(searchAnimeSelector())
-                .filter { el -> el.selectFirst("a.uk-position-cover") != null }
-                .map { el -> searchAnimeFromElement(el) }
-                .filter { it.url.isNotBlank() }
+            val seriesResults = parseAnimeList(seriesDocument)
             val seriesTotalPages = parseLastPageNumber(seriesDocument)
             val hasNext = page < seriesTotalPages
 
@@ -375,27 +327,47 @@ class WingZeroPlus :
             getDocumentWithRetry(buildUrl(realPage))
         }
 
-        val animes = document.select(searchAnimeSelector())
-            .filter { el -> el.selectFirst("a.uk-position-cover") != null }
-            .map { el -> searchAnimeFromElement(el) }
-            .filter { it.url.isNotBlank() }
-            .reversed()
+        val animes = parseAnimeList(document).reversed()
 
         val hasNext = page < totalPages
         return AnimesPage(animes, hasNext)
     }
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        // No se usa: getSearchAnime maneja el flujo directamente.
-        val typeFilter = filters.find { it is TypeFilter } as? TypeFilter
-        val isMovie = typeFilter?.toUriPart() == "movies"
-        val path = if (isMovie) "movies" else "series"
-        return GET("$baseUrl/$path?p=$page", headers)
+    // ======================= Anime Details / Episodes =====================
+
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
+
+        val isMovie = anime.url.contains("/movie/")
+
+        // Las películas no tienen lista de episodios: si solo se piden episodios no hace
+        // falta descargar la ficha.
+        if (!fetchDetails && isMovie) return SAnimeUpdate(anime, movieEpisodes(anime))
+
+        val response = client.get(getAnimeUrl(anime), headers)
+        // La URL de la serie es .../serie/7/claymore y el episodio tiene href relativo
+        // "single-serie?watch=1&episode=106"; la URL absoluta correcta reemplaza el slug
+        // por ese href: .../serie/7/single-serie?watch=1&episode=106
+        val serieBaseUrl = response.request.url.toString()
+            .substringBeforeLast("/") // quita el slug, deja .../serie/7
+        val document = response.useAsJsoup()
+
+        return SAnimeUpdate(
+            anime = if (fetchDetails) applyDetails(anime, document) else anime,
+            episodes = when {
+                !fetchEpisodes -> episodes
+                isMovie -> movieEpisodes(anime)
+                else -> parseEpisodes(document, serieBaseUrl)
+            },
+        )
     }
 
-    // ============================ Anime Details ===========================
-
-    override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
+    private fun applyDetails(anime: SAnime, document: Document): SAnime = anime.apply {
         title = document.selectFirst("h2.uk-text-contrast.uk-text-bold")?.text() ?: ""
         thumbnail_url = document.selectFirst("div.media-cover img")?.attr("src")
         description = document.selectFirst("p.uk-text-muted.uk-h4")?.text()
@@ -412,68 +384,37 @@ class WingZeroPlus :
         }
     }
 
-    // ============================== Episodes ==============================
+    // Las películas son un solo "episodio" que apunta a single-movie?watch=1 dentro de la
+    // misma URL de la película.
+    private fun movieEpisodes(anime: SAnime): List<SEpisode> = listOf(
+        SEpisode.create().apply {
+            name = "Película"
+            url = "${getAnimeUrl(anime)}/single-movie?watch=1"
+            episode_number = 1F
+        },
+    )
 
-    override fun episodeListSelector(): String = "div#episodes div.episodes"
-
-    override fun episodeFromElement(element: Element): SEpisode {
-        val rawName = element.selectFirst("dt")?.text()?.trim() ?: "Episodio"
-        val display = FilenameUtils.buildEpisodeDisplay(rawName, showFilename)
-        val relUrl = element.selectFirst("a.uk-position-cover")?.attr("href") ?: ""
-        return SEpisode.create().apply {
-            name = display.name
-            url = relUrl // se convierte a absoluta en episodeListParse
-            episode_number = display.episodeNumber
-        }
-    }
-
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        // Las películas no tienen lista de episodios: un solo "episodio" que
-        // apunta a single-movie?watch=1 dentro de la misma URL de la película.
-        if (anime.url.contains("/movie/")) {
-            val movieUrl = baseUrl + anime.url
-            return listOf(
-                SEpisode.create().apply {
-                    name = "Película"
-                    url = "$movieUrl/single-movie?watch=1"
-                    episode_number = 1F
-                },
-            )
-        }
-        val response = client.newCall(episodeListRequest(anime)).execute()
-        return episodeListParse(response)
-    }
-
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        // La URL de la serie es .../serie/7/claymore y el episodio tiene href relativo
-        // "single-serie?watch=1&episode=106"; la URL absoluta correcta reemplaza el slug
-        // por ese href: .../serie/7/single-serie?watch=1&episode=106
-        val serieBaseUrl = response.request.url.toString()
-            .substringBeforeLast("/") // quita el slug, deja .../serie/7
-
-        val doc = response.asJsoup()
-        val episodes = doc.select(episodeListSelector()).map { el ->
-            episodeFromElement(el).also { ep ->
-                if (ep.url.isNotBlank()) {
-                    ep.url = "$serieBaseUrl/${ep.url}"
-                }
+    private fun parseEpisodes(document: Document, serieBaseUrl: String): List<SEpisode> {
+        val episodes = document.select("div#episodes div.episodes").map { element ->
+            val rawName = element.selectFirst("dt")?.text()?.trim() ?: "Episodio"
+            val display = FilenameUtils.buildEpisodeDisplay(rawName, showFilename)
+            val relUrl = element.selectFirst("a.uk-position-cover")?.attr("href") ?: ""
+            SEpisode.create().apply {
+                name = display.name
+                url = if (relUrl.isNotBlank()) "$serieBaseUrl/$relUrl" else relUrl
+                episode_number = display.episodeNumber
             }
         }
         return episodes.reversed()
     }
 
-    // ============================ Video Links =============================
+    // ============================== Hosters ===============================
 
-    // Los tres métodos abstractos no se usan porque sobreescribimos getVideoList
-    override fun videoListSelector(): String = throw UnsupportedOperationException()
-    override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
-    override fun videoUrlParse(response: okhttp3.Response): String = throw UnsupportedOperationException()
-
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val epUrl = episode.url.ifBlank {
             throw Exception("URL del episodio no encontrada.")
         }
-        val doc = client.newCall(GET(epUrl, headers)).execute().asJsoup()
+        val doc = client.get(epUrl, headers).useAsJsoup()
 
         val fileId = doc.select("a[download]")
             .map { it.attr("href") }
@@ -485,7 +426,7 @@ class WingZeroPlus :
                 ?.substringBefore("/")
             ?: throw Exception("No se encontró enlace de Google Drive para este episodio.")
 
-        return gdExtractor.videosFromUrl(fileId)
+        return gdExtractor.videosFromUrl(fileId).toHosterList()
     }
 
     // ============================== Filters ===============================

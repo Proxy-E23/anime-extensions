@@ -6,12 +6,10 @@ plugins {
 
 yuzono {
     name = "Nyaa (Torrent)"
-    // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
-    className = "NyaaFactory"
-    versionCode = 19
+    versionCode = 20
     contentWarning = ContentWarning.MIXED
-    libVersion = "14"
-    // Sin torrent = true: con esa marca la app inicia el servidor torrent al abrir un anime y no al reproducir
+    libVersion = "16"
+
     source {
         lang = "all"
         baseUrl = "https://nyaa.si"

@@ -16,21 +16,19 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
-import eu.kanade.tachiyomi.network.GET
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.Request
-import okhttp3.Response
 
-class GofileSrc :
-    AnimeHttpSource(),
+@Source
+abstract class GofileSrc :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "Gofile"
-    override val baseUrl = "https://gofile.io"
-    override val lang = "all"
     override val supportsLatest = false
 
     private val preferences: SharedPreferences by getPreferencesLazy()
@@ -152,9 +150,6 @@ class GofileSrc :
 
     // ── Catálogo ──────────────────────────────────────────────────────────────
 
-    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     private fun SAnime.toCached() = GofilePreferences.CachedAnime(title, url)
 
     /**
@@ -203,18 +198,14 @@ class GofileSrc :
 
     // ── Búsqueda + Filtros ────────────────────────────────────────────────────
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException()
-
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     override suspend fun getSearchAnime(
         page: Int,
         query: String,
         filters: AnimeFilterList,
     ): AnimesPage {
-        val urlFilter = filters.filterIsInstance<UrlFilter>().firstOrNull()
-        val nameFilter = filters.filterIsInstance<NameFilter>().firstOrNull()
-        val statusFilter = filters.filterIsInstance<StatusFilter>().firstOrNull()
+        val urlFilter = filters.firstInstanceOrNull<UrlFilter>()
+        val nameFilter = filters.firstInstanceOrNull<NameFilter>()
+        val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
         val rawUrl = urlFilter?.state?.trim() ?: ""
 
         if (rawUrl.isNotBlank()) {
@@ -272,13 +263,23 @@ class GofileSrc :
 
     // ── Detalles ──────────────────────────────────────────────────────────────
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET(shareUrl(rootIdFromAnimeUrl(anime.url)))
+    // La url interna ("share::<id>...") no es una ruta del sitio: la del webview se arma
+    // con el id de la carpeta o archivo raíz.
+    override fun getAnimeUrl(anime: SAnime): String = shareUrl(rootIdFromAnimeUrl(anime.url))
 
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) fetchDetails(anime) else anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
 
     // La descripción y el estado se reconstruyen siempre desde las preferencias,
     // para reflejar cambios hechos a mano en Ajustes.
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    private fun fetchDetails(anime: SAnime): SAnime {
         val animeUrl = anime.url
 
         return anime.apply {
@@ -298,9 +299,6 @@ class GofileSrc :
     }
 
     // ── Episodios ─────────────────────────────────────────────────────────────
-
-    override fun episodeListRequest(anime: SAnime): Request = throw UnsupportedOperationException()
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
 
     private val showFilename: Boolean
         get() = GofilePreferences.showFilename(preferences)
@@ -341,7 +339,7 @@ class GofileSrc :
         link = null,
     )
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private fun fetchEpisodes(anime: SAnime): List<SEpisode> {
         val animeUrl = anime.url
         if (isMissing(animeUrl)) return emptyList()
 
@@ -376,11 +374,7 @@ class GofileSrc :
     // descarga depende de la sesión de invitado, por eso se resuelve recién al abrir el
     // hoster y no al listar los episodios.
 
-    override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException()
-
-    override fun seasonListParse(response: Response): List<SAnime> = throw UnsupportedOperationException()
-
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val parts = episode.url.split("::", limit = 4)
         if (parts.size < 4) return emptyList()
 
@@ -393,7 +387,7 @@ class GofileSrc :
         )
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val parentId = hoster.hosterUrl
         val data = hoster.internalData.split("::", limit = 2)
         if (parentId.isBlank() || data.size < 2) return emptyList()
@@ -500,7 +494,4 @@ class GofileSrc :
         }
         screen.addPreference(removeEntryPref)
     }
-
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 }

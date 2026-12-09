@@ -13,25 +13,27 @@ import aniyomi.lib.filenameutils.FilenameUtils
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
-import okhttp3.Request
-import okhttp3.Response
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 
-class DrimeSrc :
-    AnimeHttpLegacySource(),
+@Source
+abstract class DrimeSrc :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "Drime"
-    override val baseUrl = "https://app.drime.cloud"
-    override val lang = "all"
     override val supportsLatest = false
 
     private val preferences: SharedPreferences by getPreferencesLazy()
@@ -240,9 +242,6 @@ class DrimeSrc :
 
     // ── Catálogo ──────────────────────────────────────────────────────────────
 
-    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     private fun SAnime.toCached() = DrimePreferences.CachedAnime(title, url, author)
 
     /**
@@ -295,7 +294,8 @@ class DrimeSrc :
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         cachedAnimes?.let { return AnimesPage(it, false) }
 
-        val linkAnimes = buildLinkAnimes(DrimePreferences.getEntries(preferences))
+        // El extractor es bloqueante (consulta la API de Drime): se ejecuta en IO.
+        val linkAnimes = withContext(Dispatchers.IO) { buildLinkAnimes(DrimePreferences.getEntries(preferences)) }
 
         // Un fallo de Mi Drive (token inválido, red) no debe tumbar los enlaces públicos:
         // se muestra un aviso y no se guarda en caché para reintentar la próxima vez.
@@ -303,7 +303,7 @@ class DrimeSrc :
         val token = DrimePreferences.getToken(preferences)
         val driveAnimes = if (token.isNotBlank() && DrimePreferences.showDrive(preferences)) {
             try {
-                loadDriveAnimes(token)
+                withContext(Dispatchers.IO) { loadDriveAnimes(token) }
             } catch (e: Exception) {
                 cacheable = false
                 listOf(driveErrorAnime(e.message))
@@ -319,18 +319,14 @@ class DrimeSrc :
 
     // ── Búsqueda + Filtros ────────────────────────────────────────────────────
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException()
-
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     override suspend fun getSearchAnime(
         page: Int,
         query: String,
         filters: AnimeFilterList,
     ): AnimesPage {
-        val urlFilter = filters.filterIsInstance<UrlFilter>().firstOrNull()
-        val nameFilter = filters.filterIsInstance<NameFilter>().firstOrNull()
-        val statusFilter = filters.filterIsInstance<StatusFilter>().firstOrNull()
+        val urlFilter = filters.firstInstanceOrNull<UrlFilter>()
+        val nameFilter = filters.firstInstanceOrNull<NameFilter>()
+        val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
         val rawUrl = urlFilter?.state?.trim() ?: ""
 
         if (rawUrl.isNotBlank()) {
@@ -342,7 +338,7 @@ class DrimeSrc :
                 throw Exception("Este enlace ya está guardado como \"${existing.name}\"")
             }
 
-            val share = extractor.fetchShare(link.hash)
+            val share = withContext(Dispatchers.IO) { extractor.fetchShare(link.hash) }
                 ?: throw Exception("El enlace no existe, fue eliminado o requiere contraseña")
 
             val resolvedName = nameFilter?.state?.trim()
@@ -356,7 +352,7 @@ class DrimeSrc :
             )
 
             // Se arman los animes antes de guardar: si no hay videos, no se guarda nada.
-            val animes = buildAnimes(entry, link.hash, share)
+            val animes = withContext(Dispatchers.IO) { buildAnimes(entry, link.hash, share) }
             if (animes.isEmpty()) {
                 throw Exception("No se encontraron videos en ese enlace")
             }
@@ -388,18 +384,26 @@ class DrimeSrc :
 
     // ── Detalles ──────────────────────────────────────────────────────────────
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET(
-        when {
-            isDriveUrl(anime.url) || isError(anime.url) -> "$baseUrl/drive"
-            else -> shareUrl(hashFromAnimeUrl(anime.url))
-        },
-    )
+    // La url interna no es una ruta del sitio (ver formatos arriba): la del webview se
+    // reconstruye según el tipo de entrada.
+    override fun getAnimeUrl(anime: SAnime): String = when {
+        isDriveUrl(anime.url) || isError(anime.url) -> "$baseUrl/drive"
+        else -> shareUrl(hashFromAnimeUrl(anime.url))
+    }
 
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) applyDetails(anime) else anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
 
     // La descripción y el estado se reconstruyen siempre desde las preferencias,
     // para reflejar cambios hechos a mano en Ajustes.
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    private fun applyDetails(anime: SAnime): SAnime {
         val animeUrl = anime.url
 
         return anime.apply {
@@ -430,9 +434,6 @@ class DrimeSrc :
     }
 
     // ── Episodios ─────────────────────────────────────────────────────────────
-
-    override fun episodeListRequest(anime: SAnime): Request = throw UnsupportedOperationException()
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
 
     private fun episodesFromChildren(children: List<DrimeNode>, urlOf: (DrimeNode) -> String): List<SEpisode> {
         val videoFiles = children.filter { it.isVideo }
@@ -470,7 +471,10 @@ class DrimeSrc :
         created = "",
     )
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
+
+    // Bloqueante (consulta la API de Drime): se llama desde Dispatchers.IO.
+    private fun listEpisodes(anime: SAnime): List<SEpisode> {
         val animeUrl = anime.url
         if (isMissing(animeUrl) || isError(animeUrl)) return emptyList()
 
@@ -518,12 +522,12 @@ class DrimeSrc :
         }
     }
 
-    // ── Videos ────────────────────────────────────────────────────────────────
+    // ── Hosters ───────────────────────────────────────────────────────────────
 
-    override fun videoListRequest(episode: SEpisode): Request = throw UnsupportedOperationException()
-    override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) { resolveVideos(episode).toHosterList() }
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    // Bloqueante: se llama desde Dispatchers.IO.
+    private fun resolveVideos(episode: SEpisode): List<Video> {
         if (episode.url.startsWith("dfile::")) {
             val parts = episode.url.split("::", limit = 3)
             return extractor.videoFromDriveFile(requireToken(), parts[1], parts[2])
@@ -712,7 +716,4 @@ class DrimeSrc :
         }
         screen.addPreference(removeEntryPref)
     }
-
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 }

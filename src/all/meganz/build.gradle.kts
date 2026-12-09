@@ -6,11 +6,9 @@ plugins {
 
 yuzono {
     name = "MEGA"
-    // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
-    className = "Mega"
-    versionCode = 26
+    versionCode = 27
     contentWarning = ContentWarning.SAFE
-    libVersion = "14"
+    libVersion = "16"
 
     source {
         lang = "all"

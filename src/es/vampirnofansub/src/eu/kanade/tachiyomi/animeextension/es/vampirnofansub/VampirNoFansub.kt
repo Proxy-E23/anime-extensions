@@ -2,23 +2,22 @@ package eu.kanade.tachiyomi.animeextension.es.vampirnofansub
 
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
-import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.useAsJsoup
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.Request
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
-class VampirNoFansub : ParsedAnimeHttpLegacySource() {
+@Source
+abstract class VampirNoFansub : AniSource() {
 
-    override val name = "Vampir no Fansub"
-    override val baseUrl = "https://vampirnofansubs2.wordpress.com"
-    override val lang = "es"
     override val supportsLatest = true
 
     // ============================== Popular ================================
@@ -26,73 +25,73 @@ class VampirNoFansub : ParsedAnimeHttpLegacySource() {
     // /animes-bd/ (series) y /animes-bd-2/ (películas), que listan TODO lo
     // publicado con portada. No hay paginación real: es una sola página larga.
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/animes-bd/", headers)
-
-    override fun popularAnimeSelector(): String = "div.entry-content figure.wp-caption"
-
-    override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
-        val anchor = element.selectFirst("a") ?: return@apply
-        setUrlWithoutDomain(anchor.attr("abs:href"))
-        thumbnail_url = element.selectFirst("img")?.let { img ->
-            img.attr("abs:src").takeIf { it.isNotBlank() }
-                ?: img.attr("abs:data-orig-file")
-        }
-        title = element.selectFirst("figcaption strong")?.text()?.trim() ?: ""
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
+        val document = client.get("$baseUrl/animes-bd/", headers).useAsJsoup()
+        return catalogPage(document)
     }
 
     // Todo viene en una sola página: no hay siguiente.
-    override fun popularAnimeNextPageSelector(): String? = null
+    private fun catalogPage(document: Document): AnimesPage {
+        val animes = document.select(CATALOG_SELECTOR).mapNotNull(::catalogAnime)
+        return AnimesPage(animes, false)
+    }
+
+    private fun catalogAnime(element: Element): SAnime? {
+        val anchor = element.selectFirst("a") ?: return null
+        return SAnime.create().apply {
+            setUrlWithoutDomain(anchor.attr("abs:href"))
+            thumbnail_url = element.selectFirst("img")?.imageUrl()
+            title = element.selectFirst("figcaption strong")?.text()?.trim() ?: ""
+        }
+    }
 
     // ============================== Latest ==================================
     // "Últimos" = portada del blog (entradas recientes con paginación /page/N/).
 
-    override fun latestUpdatesRequest(page: Int): Request = if (page == 1) GET(baseUrl, headers) else GET("$baseUrl/page/$page/", headers)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
+        val url = if (page == 1) baseUrl else "$baseUrl/page/$page/"
+        return postsPage(client.get(url, headers).useAsJsoup())
+    }
 
-    override fun latestUpdatesSelector(): String = "article.post"
+    private fun postsPage(document: Document): AnimesPage {
+        val animes = document.select(POST_SELECTOR).mapNotNull(::postAnime)
+        val hasNextPage = document.selectFirst(NEXT_PAGE_SELECTOR) != null
+        return AnimesPage(animes, hasNextPage)
+    }
 
-    override fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create().apply {
-        val anchor = element.selectFirst("h2.entry-title a") ?: return@apply
-        setUrlWithoutDomain(anchor.attr("abs:href"))
-        title = anchor.text().trim()
-        thumbnail_url = element.selectFirst("a.entry-thumbnail img")?.let { img ->
-            img.attr("abs:src").takeIf { it.isNotBlank() }
-                ?: img.attr("abs:data-orig-file")
+    private fun postAnime(element: Element): SAnime? {
+        val anchor = element.selectFirst("h2.entry-title a") ?: return null
+        return SAnime.create().apply {
+            setUrlWithoutDomain(anchor.attr("abs:href"))
+            title = anchor.text().trim()
+            thumbnail_url = element.selectFirst("a.entry-thumbnail img")?.imageUrl()
         }
     }
 
-    override fun latestUpdatesNextPageSelector(): String? = "div.nav-previous a"
+    private fun Element.imageUrl(): String? = attr("abs:src").takeIf { it.isNotBlank() }
+        ?: attr("abs:data-orig-file").takeIf { it.isNotBlank() }
 
     // ============================== Search ==================================
     // Búsqueda nativa de WordPress (?s=), y si además hay texto y el filtro de
     // Tipo está activo, filtramos localmente el catálogo estático por título.
 
-    override fun searchAnimeSelector(): String = latestUpdatesSelector()
-    override fun searchAnimeFromElement(element: Element): SAnime = latestUpdatesFromElement(element)
-    override fun searchAnimeNextPageSelector(): String? = latestUpdatesNextPageSelector()
-
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         if (query.isNotBlank()) {
             val url = baseUrl.toHttpUrl().newBuilder().apply {
                 addQueryParameter("s", query)
                 if (page > 1) addPathSegment("page").addPathSegment(page.toString())
             }.build()
-            return GET(url, headers)
+            val document = client.get(url, headers).useAsJsoup()
+            // Si la respuesta es una de las páginas estáticas de catálogo, usamos ese parser.
+            if (document.select(CATALOG_SELECTOR).isNotEmpty() && document.select(POST_SELECTOR).isEmpty()) {
+                return catalogPage(document)
+            }
+            return postsPage(document)
         }
 
-        val typeFilter = filters.filterIsInstance<TypeFilter>().firstOrNull()
+        val typeFilter = filters.firstInstanceOrNull<TypeFilter>()
         val path = if (typeFilter?.toUriPart() == "movies") "animes-bd-2" else "animes-bd"
-        return GET("$baseUrl/$path/", headers)
-    }
-
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        val document = response.asJsoup()
-        // Si la respuesta es una de las páginas estáticas de catálogo, usamos ese parser.
-        if (document.select(popularAnimeSelector()).isNotEmpty() && document.select(searchAnimeSelector()).isEmpty()) {
-            return popularAnimeParse(response)
-        }
-        val animes = document.select(searchAnimeSelector()).map { searchAnimeFromElement(it) }
-        val hasNext = searchAnimeNextPageSelector()?.let { document.selectFirst(it) != null } ?: false
-        return AnimesPage(animes, hasNext)
+        return catalogPage(client.get("$baseUrl/$path/", headers).useAsJsoup())
     }
 
     override fun getFilterList() = AnimeFilterList(
@@ -103,34 +102,36 @@ class VampirNoFansub : ParsedAnimeHttpLegacySource() {
     // ============================== Details =================================
     //
     // IMPORTANTE — cómo funciona esta extensión ahora mismo:
-    // Este fansub protege sus enlaces de descarga (MediaFire) detrás de
-    // ouo.io, que a su vez está protegido por un Cloudflare Turnstile que
-    // NO se puede resolver de forma automática (ni con OkHttp, ni con un
-    // WebView invisible controlado por código): Cloudflare exige una
-    // interacción humana real, y no hay ninguna API pública en el SDK de
-    // Tachiyomi/Aniyomi que permita a una extensión abrir su propio WebView
-    // y recibir de vuelta la URL a la que el usuario navegó manualmente.
-    //
-    // Por eso esta extensión NO intenta resolver nada automáticamente.
-    // Funciona únicamente como catálogo: la sinopsis incluye el enlace
-    // directo a la carpeta contenedora de MediaFire en 1080p (vía ouo.io)
-    // como un link real, para que el usuario lo toque, lo resuelva
-    // manualmente en su navegador (recomendado: uno con soporte de
-    // bypass de acortadores, p.ej. Firefox + FastForward), y luego use la
-    // URL de MediaFire resultante en una extensión de MediaFire aparte.
+    // Este fansub protege sus enlaces de descarga (MediaFire) detrás de ouo.io,
+    // por eso esta extensión NO intenta resolverlos automáticamente.
+    // Funciona únicamente como catálogo: la sinopsis incluye el enlace a la
+    // carpeta contenedora de MediaFire en 1080p o versión ligera (vía ouo.io)
+    // como un link real, para que el usuario lo toque y lo resuelva manualmente
+    // en su navegador (recomendado: uno con soporte de bypass de acortadores).
+    // Luego, la URL de MediaFire resultante se usa en la extensión de MediaFire
+    // de este mismo repositorio.
 
-    override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) fetchDetails(anime) else anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
+
+    private suspend fun fetchDetails(anime: SAnime): SAnime {
+        val document = client.get(getAnimeUrl(anime), headers).useAsJsoup()
         val content = document.selectFirst("div.entry-content")
 
-        title = document.selectFirst("h1.entry-title")?.text()
+        anime.title = document.selectFirst("h1.entry-title")?.text()
             ?.replace(Regex("""\s*\[.*?]\s*"""), " ")
             ?.replace(Regex("""\s*\(\d+/(\d+|\?+)\)\s*"""), " ")
             ?.trim()
             ?: ""
 
-        thumbnail_url = content?.selectFirst("img")?.let { img ->
-            img.attr("abs:src").takeIf { it.isNotBlank() } ?: img.attr("abs:data-orig-file")
-        }
+        anime.thumbnail_url = content?.selectFirst("img")?.imageUrl()
 
         // La sinopsis está entre el encabezado "SINOPSIS" y el siguiente <hr>.
         val paragraphs = content?.select("p") ?: emptyList()
@@ -138,7 +139,7 @@ class VampirNoFansub : ParsedAnimeHttpLegacySource() {
         val baseDescription = if (sinopsisIndex != -1 && sinopsisIndex + 1 < paragraphs.size) {
             paragraphs[sinopsisIndex + 1].text().trim()
         } else {
-            // Fallback: primer párrafo largo del post.
+            // Alternativa: primer párrafo largo del post.
             paragraphs.map { it.text().trim() }.firstOrNull { it.length > 40 } ?: ""
         }
 
@@ -146,7 +147,7 @@ class VampirNoFansub : ParsedAnimeHttpLegacySource() {
 
         // El formato [texto](url) se muestra como hipervínculo en la descripción:
         // al tocarlo se abre la URL en el navegador del dispositivo.
-        description = buildString {
+        anime.description = buildString {
             if (folderLinks.isNotEmpty()) {
                 append("⚠️ Este fansub protege sus descargas con ouo.io. ")
                 append("Toca un enlace, resuélvelo en tu navegador y pega la URL de ")
@@ -164,18 +165,17 @@ class VampirNoFansub : ParsedAnimeHttpLegacySource() {
 
         // Bloque INFORMACIÓN suele venir en un <pre> con líneas "CLAVE: valor".
         val infoBlock = content?.selectFirst("pre")?.text() ?: ""
-        val genreLine = Regex("""GÉNERO:\s*(.+)""").find(infoBlock)?.groupValues?.get(1)?.trim()
-        genre = genreLine
+        anime.genre = Regex("""GÉNERO:\s*(.+)""").find(infoBlock)?.groupValues?.get(1)?.trim()
 
         val chaptersLine = Regex("""C?APÍTULOS:\s*(\d+)\s*/\s*(\d+|\?+)""").find(infoBlock)
-        status = when {
+        anime.status = when {
             chaptersLine == null -> SAnime.UNKNOWN
             chaptersLine.groupValues[2].contains("?") -> SAnime.ONGOING
             chaptersLine.groupValues[1] == chaptersLine.groupValues[2] -> SAnime.COMPLETED
             else -> SAnime.ONGOING
         }
 
-        initialized = true
+        return anime
     }
 
     private data class OuoLink(val label: String, val url: String)
@@ -238,34 +238,29 @@ class VampirNoFansub : ParsedAnimeHttpLegacySource() {
     }
 
     // ============================== Episodes ================================
-    //
-    // Esta extensión funciona solo como catálogo (ver nota en animeDetailsParse):
-    // no genera episodios reales de descarga, ya que no es posible resolver
-    // ouo.io automáticamente. Se deja un único episodio informativo que, al
-    // intentar reproducirse, explica cómo proceder manualmente.
+    // Solo catálogo (ver nota en Details): se deja un único episodio informativo
+    // que, al intentar reproducirse, explica cómo proceder manualmente.
 
-    override fun episodeListParse(response: Response): List<SEpisode> = listOf(
+    private fun fetchEpisodes(anime: SAnime): List<SEpisode> = listOf(
         SEpisode.create().apply {
-            url = "info::${response.request.url}"
+            url = "info::${getAnimeUrl(anime)}"
             name = "ℹ️ Ver sinopsis: enlace de descarga manual (ouo.io)"
             episode_number = 1f
         },
     )
 
-    override fun episodeListSelector(): String = throw UnsupportedOperationException()
-    override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
+    // ============================== Hosters =================================
 
-    // ============================== Videos ==================================
-
-    override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
-    override fun videoListSelector(): String = throw UnsupportedOperationException()
-    override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
-    override fun videoUrlParse(response: okhttp3.Response): String = throw UnsupportedOperationException()
-
-    override suspend fun getVideoList(episode: SEpisode): List<Video> = throw Exception(
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = throw Exception(
         "Esta extensión no descarga videos automáticamente. " +
             "Revisa la sinopsis de la serie: ahí encontrarás el enlace de ouo.io " +
             "a la carpeta de MediaFire (1080p). Resuélvelo manualmente en tu navegador " +
             "y usa la URL resultante en tu extensión de MediaFire.",
     )
+
+    private companion object {
+        const val CATALOG_SELECTOR = "div.entry-content figure.wp-caption"
+        const val POST_SELECTOR = "article.post"
+        const val NEXT_PAGE_SELECTOR = "div.nav-previous a"
+    }
 }

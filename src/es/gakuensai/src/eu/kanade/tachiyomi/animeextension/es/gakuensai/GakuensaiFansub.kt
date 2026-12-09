@@ -14,12 +14,14 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
 import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addListPreference
 import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.tryParse
 import keiyoushi.utils.useAsJsoup
@@ -28,8 +30,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import okhttp3.Request
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import uy.kohesive.injekt.Injekt
@@ -38,13 +38,11 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 
-class GakuensaiFansub :
-    AnimeHttpSource(),
+@Source
+abstract class GakuensaiFansub :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "Gakuensai Fansub"
-    override val baseUrl = "https://www.gakuensai.xyz"
-    override val lang = "es"
     override val supportsLatest = true
 
     // El sitio ahora es un foro SMF: todo cuelga de index.php. La misma página de proyectos
@@ -166,8 +164,6 @@ class GakuensaiFansub :
     // volver a visitar la misma página de Populares.
     private val popularPageCache = mutableMapOf<Int, AnimesPage>()
 
-    override fun popularAnimeRequest(page: Int): Request = GET(projectsUrl, headers)
-
     // Catálogo crudo completo (SFW + NSFW, sin filtrar todavía). Una sola petición: ambas
     // pestañas vienen en el mismo HTML. Si falla se propaga el error (no se cachea vacío).
     private suspend fun getFullCatalog(): List<SAnime> = popularCache ?: run {
@@ -231,9 +227,6 @@ class GakuensaiFansub :
 
     private fun sectionMark(section: String) = "\u0001$section\u0001"
 
-    // Requerido por la clase base; getPopularAnime maneja la paginación real.
-    override fun popularAnimeParse(response: Response): AnimesPage = AnimesPage(parseProjectsListing(response.asJsoup()), false)
-
     // =============================== Latest / Recientes ===============================
     // La portada lista un artículo por cada publicación (capítulo, volumen, etc.), 8 por
     // página (?articles=0, 8, 16...). Cada uno trae la "categoría" (board) y el título del
@@ -245,8 +238,6 @@ class GakuensaiFansub :
     private data class HomePost(val boardName: String, val postTitle: String)
 
     private fun homePageUrl(page: Int): String = if (page <= 1) homeUrl else "$homeUrl?articles=${(page - 1) * HOME_ARTICLES_PER_PAGE}"
-
-    override fun latestUpdatesRequest(page: Int): Request = GET(homePageUrl(page), headers)
 
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
         latestPageCache[page]?.let { return it }
@@ -306,17 +297,12 @@ class GakuensaiFansub :
             ?.value
     }
 
-    // Requerido por la clase base; getLatestUpdates maneja la consolidación real.
-    override fun latestUpdatesParse(response: Response): AnimesPage = AnimesPage(emptyList(), false)
-
     // =============================== Search ==================================
     // No hay buscador dedicado; se filtra en memoria sobre el catálogo completo.
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = popularAnimeRequest(page)
-
     private val searchPageCache = mutableMapOf<String, AnimesPage>()
 
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
-        val section = filters.filterIsInstance<CategoryFilter>().firstOrNull()?.selectedSection
+        val section = filters.firstInstanceOrNull<CategoryFilter>()?.selectedSection
         val cacheKey = "$query|$section|$page"
         searchPageCache[cacheKey]?.let { return it }
 
@@ -336,14 +322,23 @@ class GakuensaiFansub :
         return AnimesPage(pageItems, hasNext).also { searchPageCache[cacheKey] = it }
     }
 
-    // Requerido por la clase base; getSearchAnime maneja el filtrado real.
-    override fun searchAnimeParse(response: Response): AnimesPage = popularAnimeParse(response)
+    // La página de la serie se descarga una sola vez y se comparte entre detalles y
+    // episodios. Hace falta la url del anime para cachear la portada, resolver el estado
+    // por sesión, y anteponer el aviso de "solo torrent" a la descripción cuando corresponda.
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        val document = client.get(getAnimeUrl(anime), headers).useAsJsoup()
+        return SAnimeUpdate(
+            anime = if (fetchDetails) applyDetails(anime, document) else anime,
+            episodes = if (fetchEpisodes) fetchEpisodeList(document) else episodes,
+        )
+    }
 
-    // Se sobreescribe getAnimeDetails (no solo animeDetailsParse) porque hace falta la url
-    // del anime para cachear la portada, resolver el estado por sesión, y anteponer el
-    // aviso de "solo torrent" a la descripción cuando corresponda.
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
-        val document = client.get("$baseUrl${anime.url}", headers).useAsJsoup()
+    private suspend fun applyDetails(anime: SAnime, document: Document): SAnime {
         val details = parseAnimeDetails(document)
 
         val thumbnail = details.thumbnail_url
@@ -356,7 +351,13 @@ class GakuensaiFansub :
             details.description = TORRENT_ONLY_NOTICE + details.description.orEmpty()
         }
 
-        return details
+        return anime.apply {
+            title = details.title
+            thumbnail_url = details.thumbnail_url
+            description = details.description
+            genre = details.genre
+            status = details.status
+        }
     }
 
     // Filas dt/dd de los paneles de la ficha (datos técnicos, staff).
@@ -365,8 +366,6 @@ class GakuensaiFansub :
         val value = row.selectFirst("dd")?.text()?.trim().orEmpty()
         if (key.isBlank() && value.isBlank()) null else key to value
     }
-
-    override fun animeDetailsParse(response: Response): SAnime = parseAnimeDetails(response.asJsoup())
 
     private fun parseAnimeDetails(document: Document): SAnime = SAnime.create().apply {
         title = document.selectFirst("h1.ficha-hero-title")?.text()?.trim().orEmpty()
@@ -382,7 +381,7 @@ class GakuensaiFansub :
         val technical = tableRows(document, "section.ficha-tech").toMap()
         genre = technical["Fuente"]
 
-        // El estado real se completa en getAnimeDetails, que sí tiene la url del anime.
+        // El estado real se completa en applyDetails, que sí tiene la url del anime.
         status = SAnime.UNKNOWN
     }
 
@@ -409,16 +408,9 @@ class GakuensaiFansub :
         rememberStatuses(runCatching { client.get(projectsUrl, headers).useAsJsoup() }.getOrElse { fallback })
     }
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET("$baseUrl${anime.url}", headers)
-
     // ============================== Episode list ==============================
     // Los episodios ya vienen en el HTML de la ficha (sección "Descargas"). Cada botón apunta
     // a un enlace del propio sitio (sa=enlaces) que redirige al host real (MediaFire/torrent).
-    // Se sobreescribe getEpisodeList entero; el resto de hooks quedan inutilizados.
-    override fun episodeListRequest(anime: SAnime): Request = throw UnsupportedOperationException()
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
-    override fun seasonListParse(response: Response): List<SAnime> = throw UnsupportedOperationException()
-
     private fun isVideoFile(filename: String): Boolean {
         val ext = filename.substringAfterLast('.', "").lowercase()
         return ext in VIDEO_EXTENSIONS
@@ -474,8 +466,7 @@ class GakuensaiFansub :
         timeZone = TimeZone.getTimeZone("UTC")
     }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val document = client.get("$baseUrl${anime.url}", headers).useAsJsoup()
+    private suspend fun fetchEpisodeList(document: Document): List<SEpisode> {
         ensureStatuses(document)
 
         val enlaces = mediafireEnlaces(document)
@@ -536,9 +527,7 @@ class GakuensaiFansub :
     // ============================== Hosters / Video list ==============================
     // Cada episodio es un archivo de MediaFire, así que hay un único hoster. La URL directa
     // caduca, por eso se resuelve recién al abrir el hoster y no al listar los episodios.
-    override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException()
-
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val parts = episode.url.split("::")
         if (parts.size < 3) return emptyList()
         return listOf(
@@ -550,7 +539,7 @@ class GakuensaiFansub :
         )
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val quickkey = hoster.hosterUrl
         val filename = hoster.internalData
         if (quickkey.isBlank() || filename.isBlank()) return emptyList()

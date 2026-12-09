@@ -6,11 +6,9 @@ plugins {
 
 yuzono {
     name = "DantalianSubs"
-    // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
-    className = "DantalianSubs"
-    versionCode = 12
+    versionCode = 13
     contentWarning = ContentWarning.SAFE
-    libVersion = "14"
+    libVersion = "16"
 
     source {
         lang = "es"

@@ -16,29 +16,25 @@ import aniyomi.lib.googledrivescraper.ScrapedItem
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
-import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.Request
-import okhttp3.Response
 import uy.kohesive.injekt.injectLazy
 
-class GoogleDrive :
-    AnimeHttpLegacySource(),
+@Source
+abstract class GoogleDrive :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "Google Drive"
-
-    override val id = 4222017068256633289
-
-    override var baseUrl = "https://drive.google.com"
-
-    override val lang = "all"
 
     override val supportsLatest = false
 
@@ -55,16 +51,12 @@ class GoogleDrive :
     private var cloudLoadFailed = false
 
     // Caché en memoria de detalles ya resueltos por entrada, para no repetir
-    // las llamadas de red de getAnimeDetails al reabrir la misma entrada.
+    // las llamadas de red de los detalles al reabrir la misma entrada.
     // Guarda solo lo que viene de Drive (portada y details.json): el estado y el
     // aviso de "Eliminar enlace" se calculan en cada apertura desde las preferencias.
     private val detailsCache = mutableMapOf<String, ScrapedDetails>()
 
     // ============================== Popular ===============================
-
-    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
-
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 
     private fun migrateLegacyPrefs() {
         val legacy = preferences.getString("domain_list", "") ?: return
@@ -354,7 +346,8 @@ class GoogleDrive :
 
         val entries = GoogleDrivePreferences.getEntries(preferences)
         if (entries.isNotEmpty()) {
-            val build = buildEntryAnimes(entries)
+            // El scraper es bloqueante (consulta Google Drive): se ejecuta en IO.
+            val build = withContext(Dispatchers.IO) { buildEntryAnimes(entries) }
             animeList += build.animes
             if (!build.cacheable) cacheable = false
         }
@@ -363,7 +356,7 @@ class GoogleDrive :
         // se muestra un aviso y no se guarda en caché para reintentar la próxima vez.
         if (GoogleDrivePreferences.showDrive(preferences)) {
             try {
-                animeList += loadCloudAnimes()
+                animeList += withContext(Dispatchers.IO) { loadCloudAnimes() }
                 cloudLoadFailed = false
             } catch (e: Exception) {
                 cacheable = false
@@ -379,15 +372,7 @@ class GoogleDrive :
 
     // =============================== Latest ===============================
 
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     // =============================== Search ===============================
-
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException()
 
     override suspend fun getSearchAnime(
         page: Int,
@@ -395,9 +380,9 @@ class GoogleDrive :
         filters: AnimeFilterList,
     ): AnimesPage {
         val filterList = if (filters.isEmpty()) getFilterList() else filters
-        val urlFilter = filterList.filterIsInstance<UrlFilter>().firstOrNull()
-        val nameFilter = filterList.filterIsInstance<NameFilter>().firstOrNull()
-        val statusFilter = filterList.filterIsInstance<StatusFilter>().firstOrNull()
+        val urlFilter = filterList.firstInstanceOrNull<UrlFilter>()
+        val nameFilter = filterList.firstInstanceOrNull<NameFilter>()
+        val statusFilter = filterList.firstInstanceOrNull<StatusFilter>()
 
         val pastedUrl = urlFilter?.state?.trim().orEmpty()
         val status = statusFilter?.state ?: SAnime.UNKNOWN
@@ -472,20 +457,33 @@ class GoogleDrive :
 
     private fun LinkData.isCloud(): Boolean = type == CLOUD_MULTI || type == CLOUD_SINGLE || type == CLOUD_ROOT
 
-    override fun animeDetailsRequest(anime: SAnime): Request {
+    // La url interna es un JSON (LinkData): la del webview es el enlace real de Drive que
+    // guarda, o baseUrl si no se puede interpretar o es una entrada de error.
+    override fun getAnimeUrl(anime: SAnime): String {
         val parsed = try {
             json.decodeFromString<LinkData>(anime.url)
         } catch (e: Exception) {
-            return GET(baseUrl, headers = headers)
+            return baseUrl
         }
-        if (parsed.isError()) return GET(baseUrl, headers = headers)
-        return GET(parsed.url, headers = headers)
+        if (parsed.isError()) return baseUrl
+        return parsed.url
     }
+
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) withContext(Dispatchers.IO) { applyDetails(anime) } else anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
 
     // El estado y la descripción se reconstruyen siempre desde las preferencias,
     // para reflejar cambios hechos a mano en Ajustes. Lo que viene de Drive (portada y
     // details.json) se pide al abrir la entrada, así que lo completado también se actualiza.
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    // Bloqueante (consulta Google Drive): se llama desde Dispatchers.IO.
+    private fun applyDetails(anime: SAnime): SAnime {
         val parsed = try {
             json.decodeFromString<LinkData>(anime.url)
         } catch (e: Exception) {
@@ -558,11 +556,12 @@ class GoogleDrive :
     private fun removeEntryHint(entryName: String, entryUrl: String): String = "Para eliminar este enlace, copia el nombre (\"$entryName\") o la URL de abajo " +
         "y pégala en Ajustes → Eliminar enlace:\n\n$entryUrl"
 
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
-
     // ============================== Episodes ==============================
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
+
+    // Bloqueante (consulta Google Drive): se llama desde Dispatchers.IO.
+    private fun listEpisodes(anime: SAnime): List<SEpisode> {
         val parsed = json.decodeFromString<LinkData>(anime.url)
 
         if (parsed.isError()) return emptyList()
@@ -641,11 +640,11 @@ class GoogleDrive :
             }
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
+    // ============================== Hosters ===============================
 
-    // ============================ Video Links =============================
-
-    override suspend fun getVideoList(episode: SEpisode): List<Video> = GoogleDriveExtractor(client, headers).videosFromUrl(episode.url.substringAfter("?id="))
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) {
+        GoogleDriveExtractor(client, headers).videosFromUrl(episode.url.substringAfter("?id=")).toHosterList()
+    }
 
     // ============================= Utilities ==============================
 

@@ -15,11 +15,12 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
 import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.tryParse
 import keiyoushi.utils.useAsJsoup
@@ -29,8 +30,6 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Headers
-import okhttp3.Request
-import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.parser.Parser
@@ -38,13 +37,11 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 
-class KiteSubs :
-    AnimeHttpSource(),
+@Source
+abstract class KiteSubs :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "Kite Subs"
-    override val baseUrl = "https://kitesubs.ktrow.net"
-    override val lang = "es"
     override val supportsLatest = true
 
     private val projectsUrl = "$baseUrl/proyectos"
@@ -155,21 +152,15 @@ class KiteSubs :
     // Populares muestra el catálogo completo, en el orden del sitio (Activos -> Concluidos).
     private val popularPageCache = mutableMapOf<Int, AnimesPage>()
 
-    override fun popularAnimeRequest(page: Int): Request = GET(projectsUrl, headers)
-
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         popularPageCache[page]?.let { return it }
         return paginate(getCatalog().map { it.anime }, page).also { popularPageCache[page] = it }
     }
 
-    override fun popularAnimeParse(response: Response): AnimesPage = AnimesPage(parseCatalog(response.asJsoup()).map { it.anime }, false)
-
     // ================================ Latest ================================
     // Recientes sale del feed RSS: cada item es un lanzamiento, así que una misma serie puede
     // aparecer varias veces. Se deja solo el más reciente de cada una (el feed ya viene
     // ordenado de más nuevo a más viejo). No se cachea: el feed es pequeño y cambia seguido.
-    override fun latestUpdatesRequest(page: Int): Request = GET(rssUrl, headers)
-
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
         val xml = client.get(rssUrl, headers).use { it.body.string() }
 
@@ -183,8 +174,6 @@ class KiteSubs :
 
         return paginate(animes, page)
     }
-
-    override fun latestUpdatesParse(response: Response): AnimesPage = AnimesPage(parseFeed(response.body.string()), false)
 
     private fun parseFeed(xml: String): List<SAnime> {
         val document = Jsoup.parse(xml, rssUrl, Parser.xmlParser())
@@ -210,12 +199,10 @@ class KiteSubs :
 
     // =============================== Search ==================================
     // El sitio no tiene buscador propio: se filtra en memoria sobre el catálogo completo.
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = popularAnimeRequest(page)
-
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
-        val status = filters.filterIsInstance<StatusFilter>().firstOrNull()?.selected
-        val workType = filters.filterIsInstance<WorkTypeFilter>().firstOrNull()?.selected
-        val subtitleType = filters.filterIsInstance<SubtitleTypeFilter>().firstOrNull()?.selected
+        val status = filters.firstInstanceOrNull<StatusFilter>()?.selected
+        val workType = filters.firstInstanceOrNull<WorkTypeFilter>()?.selected
+        val subtitleType = filters.firstInstanceOrNull<SubtitleTypeFilter>()?.selected
         val text = query.trim().lowercase(Locale.ROOT)
 
         val filtered = getCatalog()
@@ -230,25 +217,29 @@ class KiteSubs :
         return paginate(filtered, page)
     }
 
-    // Requerido por la clase base; getSearchAnime maneja el filtrado real.
-    override fun searchAnimeParse(response: Response): AnimesPage = popularAnimeParse(response)
-
     // ============================== Detalles ==============================
-    override fun animeDetailsRequest(anime: SAnime): Request = GET("$baseUrl${anime.url}", headers)
-
-    override fun animeDetailsParse(response: Response): SAnime = parseDetails(response.asJsoup())
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) fetchDetails(anime) else anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
 
     // El estado del proyecto no aparece en la ficha, solo en /proyectos: se toma del catálogo.
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
-        val details = parseDetails(client.get("$baseUrl${anime.url}", headers).useAsJsoup())
+    private suspend fun fetchDetails(anime: SAnime): SAnime {
+        val document = client.get(getAnimeUrl(anime), headers).useAsJsoup()
+        applyDetails(anime, document)
         val entry = runCatching { getCatalog() }.getOrNull()?.firstOrNull { it.anime.url == anime.url }
-        details.status = entry?.let { statusOf(it.projectStatus) } ?: SAnime.UNKNOWN
+        anime.status = entry?.let { statusOf(it.projectStatus) } ?: SAnime.UNKNOWN
         // Misma portada que en las listas (alojada en el sitio), para que sea consistente.
-        entry?.anime?.thumbnail_url?.let { details.thumbnail_url = it }
-        return details
+        entry?.anime?.thumbnail_url?.let { anime.thumbnail_url = it }
+        return anime
     }
 
-    private fun parseDetails(document: Document): SAnime = SAnime.create().apply {
+    private fun applyDetails(anime: SAnime, document: Document): SAnime = anime.apply {
         title = document.selectFirst("h1.series-title")?.text()?.trim().orEmpty()
 
         // Se prefiere el póster alojado en el sitio; og:image puede apuntar a imgur o MyAnimeList,
@@ -285,10 +276,6 @@ class KiteSubs :
     // enlaces a MediaFire (archivo o carpeta) o a transfer.it (carpeta). Se resuelven hasta
     // llegar a los archivos de video y el nombre/orden sale del nombre real del archivo,
     // porque la columna "Ep" de la fila puede ser un rango (p. ej. "01-12").
-    override fun episodeListRequest(anime: SAnime): Request = throw UnsupportedOperationException()
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
-    override fun seasonListParse(response: Response): List<SAnime> = throw UnsupportedOperationException()
-
     private enum class Host(val tag: String, val label: String) {
         MEDIAFIRE("mf", "MediaFire"),
         TRANSFER("tr", "transfer.it"),
@@ -338,8 +325,8 @@ class KiteSubs :
         .filter { !it.isFolder && (link.subFileHandle == null || it.handle == link.subFileHandle) }
         .map { RemoteFile(Host.TRANSFER, link.handle, it.handle, it.name, it.timestamp) }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val document = client.get("$baseUrl${anime.url}", headers).useAsJsoup()
+    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> {
+        val document = client.get(getAnimeUrl(anime), headers).useAsJsoup()
 
         // Cada fila: fecha de publicación (dd/MM/yy) y sus enlaces de descarga.
         val rows = document.select("table.episode-matrix tbody tr").map { row ->
@@ -377,9 +364,7 @@ class KiteSubs :
     // ============================== Hosters / Video list ==============================
     // Cada episodio es un archivo, así que hay un único hoster. La URL directa caduca, por
     // eso se resuelve recién al abrir el hoster y no al listar los episodios.
-    override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException()
-
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val parts = episode.url.split(SEP, limit = 4)
         if (parts.size < 4) return emptyList()
         val (tag, id, nodeId, filename) = parts
@@ -394,7 +379,7 @@ class KiteSubs :
         )
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val filename = hoster.internalData
         if (hoster.hosterUrl.isBlank() || filename.isBlank()) return emptyList()
         val title = filename.substringBeforeLast('.')

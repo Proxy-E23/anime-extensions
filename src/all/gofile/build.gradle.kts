@@ -6,9 +6,7 @@ plugins {
 
 yuzono {
     name = "Gofile"
-    // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
-    className = "GofileSrc"
-    versionCode = 4
+    versionCode = 5
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 

@@ -9,42 +9,37 @@ import aniyomi.lib.googledrivescraper.GoogleDriveScraper
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
-import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.useAsJsoup
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.TextNode
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
-class DantalianSubs :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class DantalianSubs :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "DantalianSubs"
-    override val baseUrl = "https://dantaliansubs.moe"
-    override val lang = "es"
     override val supportsLatest = true
 
     // El challenge de Cloudflare aparece en todo el sitio, no solo en un CDN de video
     // puntual (los videos viven en Google Drive), así que el interceptor va en el client
-    // principal. Se usa lazy porque CloudflareInterceptor toca clases de android.webkit,
-    // que no existen en el Inspector (corre en JVM pura); con lazy solo se instancia al
-    // hacer la primera petición real, no al construir la fuente.
-    override val client: OkHttpClient by lazy {
-        super.client.newBuilder()
-            .addInterceptor(CloudflareInterceptor(super.client))
-            .build()
-    }
+    // principal. CloudflareInterceptor toca clases de android.webkit, que no existen en
+    // el Inspector (corre en JVM pura); configureClient solo se ejecuta al crear el client
+    // en la primera petición real, no al construir la fuente.
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(CloudflareInterceptor(network.client))
 
     private val preferences by getPreferencesLazy()
 
@@ -63,7 +58,7 @@ class DantalianSubs :
 
     // ============================ Caché de portadas ============================
     // Portadas guardadas en SharedPreferences para que sobrevivan al cierre de la app.
-    // Se actualizan al abrir la serie (getAnimeDetails) y se usan primero al construir
+    // Se actualizan al abrir la serie (detalles) y se usan primero al construir
     // el listado en Populares/Recientes.
     private val thumbnailPrefs by lazy {
         Injekt.get<Application>().getSharedPreferences("source_${id}_thumbnails", 0x0000)
@@ -80,32 +75,22 @@ class DantalianSubs :
     // repetir peticiones dentro de la misma sesión sin arrastrar datos viejos entre sesiones.
     private var popularCache: List<SAnime>? = null
     private var latestCache: List<SAnime>? = null
-    private val detailsCache = mutableMapOf<String, SAnime>()
     private val episodesCache = mutableMapOf<String, List<SEpisode>>()
     private val animePageCache = mutableMapOf<String, Document>()
 
-    // Evita descargar la página de la serie dos veces: getAnimeDetails y getEpisodeList
-    // se llaman por separado, pero ambos usan el mismo Document.
-    private fun fetchAnimePageDocument(anime: SAnime): Document = animePageCache.getOrPut(anime.url) {
-        client.newCall(GET(baseUrl + anime.url, headers)).execute().asJsoup()
+    // Evita descargar la página de la serie dos veces: detalles y episodios se piden
+    // por separado, pero ambos usan el mismo Document.
+    private suspend fun fetchAnimePageDocument(anime: SAnime): Document = animePageCache.getOrPut(anime.url) {
+        client.get(getAnimeUrl(anime), headers).useAsJsoup()
     }
 
-    // Populares y Recientes viven en la misma página (/anime/), así que se descarga y
-    // parsea una sola vez.
-    private fun fetchAnimeListDocument(): Document = client.newCall(GET(animeListUrl, headers)).execute().asJsoup()
+    private suspend fun fetchAnimeListDocument(): Document = client.get(animeListUrl, headers).useAsJsoup()
 
     // ============================== Popular =================================
     // Sección "Anime finalizado".
 
-    override fun popularAnimeRequest(page: Int): Request = GET(animeListUrl, headers)
-
     override suspend fun getPopularAnime(page: Int): AnimesPage {
-        val all = popularCache ?: run {
-            val document = fetchAnimeListDocument()
-            val list = parseFinishedSection(document)
-            popularCache = list
-            list
-        }
+        val all = popularCache ?: parseFinishedSection(fetchAnimeListDocument()).also { popularCache = it }
         return AnimesPage(all, false)
     }
 
@@ -116,25 +101,11 @@ class DantalianSubs :
         return container.select(".ultp-block-item").mapNotNull { animeFromGridItem(it) }
     }
 
-    // Requeridos por la clase base; getPopularAnime maneja el parseo real (dos secciones
-    // en la misma página no encajan con el selector simple de ParsedAnimeHttpSource).
-    override fun popularAnimeSelector(): String = ".ultp-block-item"
-    override fun popularAnimeFromElement(element: Element): SAnime = animeFromGridItem(element) ?: SAnime.create()
-    override fun popularAnimeNextPageSelector(): String? = null
-    override fun popularAnimeParse(response: Response): AnimesPage = AnimesPage(parseFinishedSection(response.asJsoup()), false)
-
     // =============================== Latest =================================
     // Sección "Anime en progreso".
 
-    override fun latestUpdatesRequest(page: Int): Request = GET(animeListUrl, headers)
-
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        val all = latestCache ?: run {
-            val document = fetchAnimeListDocument()
-            val list = parseInProgressSection(document)
-            latestCache = list
-            list
-        }
+        val all = latestCache ?: parseInProgressSection(fetchAnimeListDocument()).also { latestCache = it }
         return AnimesPage(all, false)
     }
 
@@ -144,11 +115,6 @@ class DantalianSubs :
             ?: return emptyList()
         return container.select(".ultp-block-item").mapNotNull { animeFromGridItem(it) }
     }
-
-    override fun latestUpdatesSelector(): String = ".ultp-block-item"
-    override fun latestUpdatesFromElement(element: Element): SAnime = animeFromGridItem(element) ?: SAnime.create()
-    override fun latestUpdatesNextPageSelector(): String? = null
-    override fun latestUpdatesParse(response: Response): AnimesPage = AnimesPage(parseInProgressSection(response.asJsoup()), false)
 
     // Cada item de grid (Ultimate Post) trae link, título y miniatura de catálogo.
     // La miniatura cacheada, si existe, prevalece sobre la del catálogo: en las páginas
@@ -170,11 +136,6 @@ class DantalianSubs :
     // =============================== Search ==================================
     // El sitio no tiene buscador propio útil para scraping; se filtra en memoria sobre
     // el catálogo combinado (finalizado + en progreso).
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = GET(animeListUrl, headers)
-
-    override fun searchAnimeSelector(): String = popularAnimeSelector()
-    override fun searchAnimeFromElement(element: Element): SAnime = popularAnimeFromElement(element)
-    override fun searchAnimeNextPageSelector(): String? = null
 
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         val document = fetchAnimeListDocument()
@@ -183,23 +144,24 @@ class DantalianSubs :
         return AnimesPage(filtered, false)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage = popularAnimeParse(response)
+    // ======================= Anime Details / Episodes =========================
 
-    // ============================ Anime Details ==============================
-    // Se sobreescribe getAnimeDetails (no solo animeDetailsParse) para cachear la
-    // portada de forma persistente usando la url del anime.
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
-        detailsCache[anime.url]?.let { return it }
-
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
         val document = fetchAnimePageDocument(anime)
-        val details = animeDetailsParse(document)
-
-        details.thumbnail_url?.let { cacheThumbnail(anime.url, it) }
-        detailsCache[anime.url] = details
-        return details
+        return SAnimeUpdate(
+            anime = if (fetchDetails) applyDetails(anime, document) else anime,
+            episodes = if (fetchEpisodes) fetchEpisodeList(anime, document) else episodes,
+        )
     }
 
-    override fun animeDetailsParse(document: Document): SAnime = SAnime.create().apply {
+    // Además de llenar los datos, cachea la portada de forma persistente
+    // usando la url del anime.
+    private fun applyDetails(anime: SAnime, document: Document): SAnime = anime.apply {
         title = document.selectFirst("h1.page-title")?.text()?.trim() ?: ""
         thumbnail_url = document.selectFirst("figure.wp-block-image img")?.attr("data-src")?.ifBlank { null }
 
@@ -225,6 +187,8 @@ class DantalianSubs :
             if (!codec.isNullOrBlank()) appendLine("Codec: $codec")
             if (!resolucion.isNullOrBlank()) appendLine("Resolución: $resolucion")
         }.trim().ifBlank { null }
+
+        thumbnail_url?.let { cacheThumbnail(this.url, it) }
     }
 
     // ============================ Episode List ================================
@@ -232,10 +196,8 @@ class DantalianSubs :
     // (o con todos los episodios subidos) tienen un link único a una carpeta de Drive;
     // series en emisión tienen un link suelto por episodio. Se intenta primero la
     // carpeta y, si no aparece, se cae al parseo de links sueltos.
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private fun fetchEpisodeList(anime: SAnime, document: Document): List<SEpisode> {
         episodesCache[anime.url]?.let { return it }
-
-        val document = fetchAnimePageDocument(anime)
 
         val episodes = findDriveFolderLink(document)?.let { folderUrl ->
             val scraped = gdScraper.scrapeEpisodes(folderUrl)
@@ -306,18 +268,12 @@ class DantalianSubs :
         return episodes
     }
 
-    override fun episodeListSelector(): String = throw UnsupportedOperationException()
-    override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
+    // ============================== Hosters ===============================
 
-    // ============================ Video Links ===============================
-    override fun videoListSelector(): String = throw UnsupportedOperationException()
-    override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
-    override fun videoUrlParse(response: okhttp3.Response): String = throw UnsupportedOperationException()
-
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val fileId = extractDriveFileId(episode.url)
             ?: throw Exception("No se pudo interpretar el link de Google Drive para este episodio.")
-        return gdExtractor.videosFromUrl(fileId)
+        return gdExtractor.videosFromUrl(fileId).toHosterList()
     }
 
     // El id de Drive puede venir como "...uc?id=XXXX" (link de carpeta, ya normalizado

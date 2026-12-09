@@ -12,24 +12,25 @@ import aniyomi.lib.mediafireextractor.MediaFireLink
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
-import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
-import okhttp3.Request
-import okhttp3.Response
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-class MediaFireSrc :
-    AnimeHttpLegacySource(),
+@Source
+abstract class MediaFireSrc :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "MediaFire"
-    override val baseUrl = "https://www.mediafire.com"
-    override val lang = "all"
     override val supportsLatest = false
 
     private val preferences: SharedPreferences by getPreferencesLazy()
@@ -121,9 +122,6 @@ class MediaFireSrc :
 
     // ── Catálogo ──────────────────────────────────────────────────────────────
 
-    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     /** Texto en la descripción de cada entrada para poder eliminarla desde Ajustes → Eliminar enlace. */
     private fun removeEntryHint(entryName: String, entryUrl: String): String = "Para eliminar este enlace, copia el nombre (\"$entryName\") o la URL de abajo " +
         "y pégala en Ajustes → Eliminar enlace:\n\n$entryUrl"
@@ -192,7 +190,8 @@ class MediaFireSrc :
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         cachedAnimes?.let { return AnimesPage(it, false) }
 
-        val animes = buildEntryAnimes(MediaFirePreferences.getEntries(preferences))
+        // El extractor es bloqueante (lista carpetas y archivos): se ejecuta en IO.
+        val animes = withContext(Dispatchers.IO) { buildEntryAnimes(MediaFirePreferences.getEntries(preferences)) }
 
         cachedAnimes = animes
         return AnimesPage(animes, false)
@@ -200,18 +199,14 @@ class MediaFireSrc :
 
     // ── Búsqueda + Filtros ────────────────────────────────────────────────────
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException()
-
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     override suspend fun getSearchAnime(
         page: Int,
         query: String,
         filters: AnimeFilterList,
     ): AnimesPage {
-        val urlFilter = filters.filterIsInstance<UrlFilter>().firstOrNull()
-        val nameFilter = filters.filterIsInstance<NameFilter>().firstOrNull()
-        val statusFilter = filters.filterIsInstance<StatusFilter>().firstOrNull()
+        val urlFilter = filters.firstInstanceOrNull<UrlFilter>()
+        val nameFilter = filters.firstInstanceOrNull<NameFilter>()
+        val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
         val rawUrl = urlFilter?.state?.trim() ?: ""
 
         if (rawUrl.isNotBlank()) {
@@ -225,18 +220,22 @@ class MediaFireSrc :
 
             val resolvedName = nameFilter?.state?.trim()
                 ?.takeIf { it.isNotBlank() }
-                ?: when (link) {
-                    is MediaFireLink.File -> resolveFileName(link.quickkey, link.filename).substringBeforeLast('.')
-                    is MediaFireLink.Folder -> extractor.fetchFolderName(link.key)
+                ?: withContext(Dispatchers.IO) {
+                    when (link) {
+                        is MediaFireLink.File -> resolveFileName(link.quickkey, link.filename).substringBeforeLast('.')
+                        is MediaFireLink.Folder -> extractor.fetchFolderName(link.key)
+                    }
                 }
 
             val entry = MediaFirePreferences.Entry(resolvedName, rawUrl, statusFilter?.state ?: SAnime.UNKNOWN)
             MediaFirePreferences.addEntry(preferences, entry.name, entry.url, entry.status)
             cachedAnimes = null
 
-            val result = when (link) {
-                is MediaFireLink.File -> listOf(buildSingleFileAnime(entry))
-                is MediaFireLink.Folder -> buildFolderAnime(entry, link.key)
+            val result = withContext(Dispatchers.IO) {
+                when (link) {
+                    is MediaFireLink.File -> listOf(buildSingleFileAnime(entry))
+                    is MediaFireLink.Folder -> buildFolderAnime(entry, link.key)
+                }
             }
             return AnimesPage(result, false)
         }
@@ -296,21 +295,31 @@ class MediaFireSrc :
         else -> AnimeUrlRef.RootFolder(url)
     }
 
-    override fun animeDetailsRequest(anime: SAnime): Request = when (val ref = parseAnimeUrl(anime.url)) {
-        is AnimeUrlRef.Missing -> GET(baseUrl)
-        is AnimeUrlRef.RootFile -> GET(ref.entryUrl)
-        is AnimeUrlRef.RootFolder -> GET(ref.entryUrl)
-        is AnimeUrlRef.ExpandedFile -> GET("$baseUrl/file/${ref.quickkey}")
-        is AnimeUrlRef.ExpandedFolder -> GET("$baseUrl/folder/${ref.key}")
+    // La url interna no es una ruta del sitio (ver formatos arriba): la del webview se
+    // reconstruye según el tipo de entrada.
+    override fun getAnimeUrl(anime: SAnime): String = when (val ref = parseAnimeUrl(anime.url)) {
+        is AnimeUrlRef.Missing -> baseUrl
+        is AnimeUrlRef.RootFile -> ref.entryUrl
+        is AnimeUrlRef.RootFolder -> ref.entryUrl
+        is AnimeUrlRef.ExpandedFile -> "$baseUrl/file/${ref.quickkey}"
+        is AnimeUrlRef.ExpandedFolder -> "$baseUrl/folder/${ref.key}"
     }
 
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) applyDetails(anime) else anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
 
     // La descripción se reconstruye siempre para que el aviso de "Eliminar
     // enlace" aparezca también en entradas guardadas antes de este campo.
     // Los sub-items (ExpandedFile/ExpandedFolder) no tienen enlace propio,
     // así que se devuelven sin tocar la descripción.
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime = when (val ref = parseAnimeUrl(anime.url)) {
+    private fun applyDetails(anime: SAnime): SAnime = when (val ref = parseAnimeUrl(anime.url)) {
         is AnimeUrlRef.Missing -> anime.apply {
             // El nombre real (sin el prefijo "❌ ...") se recupera por URL.
             val realName = MediaFirePreferences.findByUrl(preferences, ref.entryUrl)?.name ?: anime.title
@@ -331,10 +340,10 @@ class MediaFireSrc :
 
     // ── Episodios ─────────────────────────────────────────────────────────────
 
-    override fun episodeListRequest(anime: SAnime): Request = throw UnsupportedOperationException()
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
+    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    // Bloqueante (consulta MediaFire): se llama desde Dispatchers.IO.
+    private fun listEpisodes(anime: SAnime): List<SEpisode> {
         val ref = parseAnimeUrl(anime.url)
 
         // Entrada de error — sin episodios
@@ -389,16 +398,13 @@ class MediaFireSrc :
             }
     }
 
-    // ── Videos ────────────────────────────────────────────────────────────────
+    // ── Hosters ───────────────────────────────────────────────────────────────
 
-    override fun videoListRequest(episode: SEpisode): Request = throw UnsupportedOperationException()
-    override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
-
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val parts = episode.url.split("::")
         val quickkey = parts[1]
         val filename = parts[2]
-        return extractor.videoFromFile(quickkey, filename)
+        return withContext(Dispatchers.IO) { extractor.videoFromFile(quickkey, filename).toHosterList() }
     }
 
     private val showFilename: Boolean
@@ -506,7 +512,4 @@ class MediaFireSrc :
             },
         )
     }
-
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 }

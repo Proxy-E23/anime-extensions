@@ -6,11 +6,9 @@ plugins {
 
 yuzono {
     name = "BeatZ Anime"
-    // Clase escrita a mano: los bloques source { } solo describen las fuentes (metadatos) y no generan código
-    className = "BeatZAnime"
-    versionCode = 11
+    versionCode = 12
     contentWarning = ContentWarning.SAFE
-    libVersion = "14"
+    libVersion = "16"
 
     source {
         lang = "es"

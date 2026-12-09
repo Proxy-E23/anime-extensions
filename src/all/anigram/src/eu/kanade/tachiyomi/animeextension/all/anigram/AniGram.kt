@@ -11,13 +11,17 @@ import aniyomi.lib.filenameutils.FilenameUtils
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
-import okhttp3.Request
-import okhttp3.Response
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.File
@@ -26,13 +30,11 @@ import java.io.File
  * AniGram: biblioteca de anime guardada en Telegram.
  * Ajustes: credenciales de Telegram, enlace de un mensaje del tema "Catalogo" y opciones de nombres.
  */
-class AniGram :
-    AnimeHttpLegacySource(),
+@Source
+abstract class AniGram :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "AniGram"
-    override val baseUrl = "https://telegram.org"
-    override val lang = "all"
     override val supportsLatest = false
 
     private val preferences by getPreferencesLazy()
@@ -334,18 +336,29 @@ class AniGram :
 
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         if (page > 1) return AnimesPage(emptyList(), false)
-        return AnimesPage(cargarCatalogo().map { aSAnime(it) }, false)
+        // TDLib es bloqueante (espera el estado de la sesión): se ejecuta en IO.
+        return withContext(Dispatchers.IO) { AnimesPage(cargarCatalogo().map { aSAnime(it) }, false) }
     }
 
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         if (page > 1) return AnimesPage(emptyList(), false)
-        val todos = cargarCatalogo()
+        val todos = withContext(Dispatchers.IO) { cargarCatalogo() }
         val q = Catalogo.normalizar(query)
         val filtrados = if (q.isBlank()) todos else todos.filter { Catalogo.normalizar(it.titulo).contains(q) }
         return AnimesPage(filtrados.map { aSAnime(it) }, false)
     }
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) withContext(Dispatchers.IO) { applyDetails(anime) } else anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
+
+    private fun applyDetails(anime: SAnime): SAnime {
         preparar()
         Catalogo.buscarPorClave(anime.url)?.let { llenar(anime, it) }
         return anime
@@ -359,7 +372,10 @@ class AniGram :
         else -> "${bytes / 1048576} MB"
     }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
+
+    // Bloqueante (TDLib): se llama desde Dispatchers.IO.
+    private fun listEpisodes(anime: SAnime): List<SEpisode> {
         preparar()
         val partes = anime.url.split("|")
         if (partes.size < 2) throw Exception("Entrada invalida: ${anime.url}. Recarga el catalogo")
@@ -387,7 +403,10 @@ class AniGram :
         }
     }
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) { resolveVideos(episode).toHosterList() }
+
+    // Bloqueante (TDLib): se llama desde Dispatchers.IO.
+    private fun resolveVideos(episode: SEpisode): List<Video> {
         val partes = episode.url.split("|")
         val chatId = partes.getOrNull(0)?.toLongOrNull()
         val mensajeId = partes.getOrNull(1)?.toLongOrNull()
@@ -397,18 +416,6 @@ class AniGram :
             TdSession.archivoDeMensaje(chatId, mensajeId)
         }
         val url = TdSession.servidor().registrar(archivo)
-        return listOf(Video(url, "Telegram - ${archivo.nombre}", url))
+        return listOf(Video(videoUrl = url, videoTitle = "Telegram - ${archivo.nombre}"))
     }
-
-    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException("popularAnimeRequest")
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException("popularAnimeParse")
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException("searchAnimeRequest")
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException("searchAnimeParse")
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException("latestUpdatesRequest")
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException("latestUpdatesParse")
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException("animeDetailsParse")
-    override fun episodeListRequest(anime: SAnime): Request = throw UnsupportedOperationException("episodeListRequest")
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException("episodeListParse")
-    override fun videoListRequest(episode: SEpisode): Request = throw UnsupportedOperationException("videoListRequest")
-    override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException("videoListParse")
 }

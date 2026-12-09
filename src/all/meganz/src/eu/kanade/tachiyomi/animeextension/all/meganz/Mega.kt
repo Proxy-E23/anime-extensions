@@ -17,25 +17,27 @@ import aniyomi.lib.megaextractor.MegaNode
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.Request
-import okhttp3.Response
 
-class Mega :
-    AnimeHttpLegacySource(),
+@Source
+abstract class Mega :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "MEGA"
-    override val baseUrl = "https://mega.nz"
-    override val lang = "all"
     override val supportsLatest = false
 
     private val json = Json {
@@ -135,9 +137,6 @@ class Mega :
 
     // ── Catálogo ──────────────────────────────────────────────────────────────
 
-    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         cachedAnimes?.let { return AnimesPage(it, false) }
 
@@ -149,7 +148,8 @@ class Mega :
         var cacheable = true
         if (MegaPreferences.showCloudDrive(preferences) && extractor.isLoggedIn()) {
             try {
-                animeList += loadCloudDriveAnimes()
+                // El extractor es bloqueante (API de MEGA + descifrado): se ejecuta en IO.
+                animeList += withContext(Dispatchers.IO) { loadCloudDriveAnimes() }
                 cloudDriveLoadFailed = false
             } catch (e: Exception) {
                 cloudDriveLoadFailed = true
@@ -158,7 +158,7 @@ class Mega :
             }
         }
 
-        animeList += buildEntryAnimes(MegaPreferences.getEntries(preferences))
+        animeList += withContext(Dispatchers.IO) { buildEntryAnimes(MegaPreferences.getEntries(preferences)) }
 
         if (cacheable) cachedAnimes = animeList
         return AnimesPage(animeList, false)
@@ -205,7 +205,7 @@ class Mega :
 
     /**
      * El nombre real de un archivo único se resuelve de forma perezosa en
-     * getAnimeDetails, igual que hacen Drive/MediaFire.
+     * los detalles, igual que hacen Drive/MediaFire.
      */
     private fun buildSingleFileAnime(
         entryName: String,
@@ -346,13 +346,10 @@ class Mega :
 
     // ── Búsqueda + Filtros (agregar nuevo enlace) ──────────────────────────
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException()
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
-        val urlFilter = filters.filterIsInstance<UrlFilter>().firstOrNull()
-        val nameFilter = filters.filterIsInstance<NameFilter>().firstOrNull()
-        val statusFilter = filters.filterIsInstance<StatusFilter>().firstOrNull()
+        val urlFilter = filters.firstInstanceOrNull<UrlFilter>()
+        val nameFilter = filters.firstInstanceOrNull<NameFilter>()
+        val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
         val rawUrl = urlFilter?.state?.trim() ?: ""
 
         if (rawUrl.isNotBlank()) {
@@ -366,22 +363,26 @@ class Mega :
 
             var sizeLabel: String? = null
             val resolvedName = nameFilter?.state?.trim()?.takeIf { it.isNotBlank() }
-                ?: when (link) {
-                    is MegaLink.File -> {
-                        val meta = runCatching { resolveSingleFileCached(link) }.getOrNull()
-                        sizeLabel = meta?.size?.let { formatBytes(it) }
-                        meta?.name ?: link.handle
+                ?: withContext(Dispatchers.IO) {
+                    when (link) {
+                        is MegaLink.File -> {
+                            val meta = runCatching { resolveSingleFileCached(link) }.getOrNull()
+                            sizeLabel = meta?.size?.let { formatBytes(it) }
+                            meta?.name ?: link.handle
+                        }
+                        is MegaLink.Folder -> link.handle
                     }
-                    is MegaLink.Folder -> link.handle
                 }
 
             val entry = MegaPreferences.Entry(resolvedName, rawUrl, statusFilter?.state ?: SAnime.UNKNOWN)
             MegaPreferences.addEntry(preferences, entry.name, entry.url, entry.status)
             cachedAnimes = null
 
-            val anime = when (link) {
-                is MegaLink.File -> buildSingleFileAnime(entry.name, entry.url, sizeLabel, entry.status)
-                is MegaLink.Folder -> buildFolderAnime(entry, link)
+            val anime = withContext(Dispatchers.IO) {
+                when (link) {
+                    is MegaLink.File -> buildSingleFileAnime(entry.name, entry.url, sizeLabel, entry.status)
+                    is MegaLink.Folder -> buildFolderAnime(entry, link)
+                }
             }
             return AnimesPage(listOf(anime), false)
         }
@@ -403,20 +404,25 @@ class Mega :
 
     // ── Detalles ──────────────────────────────────────────────────────────────
 
-    // El botón "abrir en WebView" usa la URL que devuelve este método. Se
-    // navega al link real de MEGA guardado en anime.url; si el parseo falla
-    // o es una entrada "fantasma" (error404), se usa baseUrl como fallback.
-    override fun animeDetailsRequest(anime: SAnime): Request {
-        val parsed = try {
-            json.decodeFromString<MegaLinkData>(anime.url)
-        } catch (e: Exception) {
-            return GET(baseUrl)
-        }
-        return GET(parsed.url)
+    // El botón "abrir en WebView" usa la URL que devuelve getAnimeUrl. Se navega al link
+    // real de MEGA guardado en anime.url; si el parseo falla se usa baseUrl como fallback.
+    override fun getAnimeUrl(anime: SAnime): String = try {
+        json.decodeFromString<MegaLinkData>(anime.url).url
+    } catch (e: Exception) {
+        baseUrl
     }
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) applyDetails(anime) else anime,
+        episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
+    )
+
+    private fun applyDetails(anime: SAnime): SAnime {
         val parsed = try {
             json.decodeFromString<MegaLinkData>(anime.url)
         } catch (e: Exception) {
@@ -450,10 +456,10 @@ class Mega :
 
     // ── Episodios ─────────────────────────────────────────────────────────────
 
-    override fun episodeListRequest(anime: SAnime): Request = throw UnsupportedOperationException()
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
+    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    // Bloqueante (API de MEGA + descifrado): se llama desde Dispatchers.IO.
+    private fun listEpisodes(anime: SAnime): List<SEpisode> {
         val parsed = json.decodeFromString<MegaLinkData>(anime.url)
 
         if (parsed.type == "error404" || parsed.type == "cloud_error") return emptyList()
@@ -596,12 +602,12 @@ class Mega :
         else -> ""
     }
 
-    // ── Video ────────────────────────────────────────────────────────────────
+    // ── Hosters ──────────────────────────────────────────────────────────────
 
-    override fun videoListRequest(episode: SEpisode): Request = throw UnsupportedOperationException()
-    override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) { resolveVideos(episode).toHosterList() }
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    // Bloqueante: se llama desde Dispatchers.IO.
+    private fun resolveVideos(episode: SEpisode): List<Video> {
         val data = json.decodeFromString<MegaEpisodeData>(episode.url)
 
         if (data.fromCloudDrive) {
@@ -639,9 +645,6 @@ class Mega :
     }
 
     // ── Latest (no soportado) ──────────────────────────────────────────────
-
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 
     // ── Utilidades de serialización ────────────────────────────────────────
 
