@@ -106,6 +106,10 @@ abstract class FallenSubs :
         val list = document.select("ul#portfolio-list li")
             .map { catalogAnimeFromElement(it) }
             .filter { it.url.isNotBlank() }
+        // Una lista vacía significa que el sitio respondió algo inesperado (p. ej. una página de
+        // error con código 200). Se informa y no se guarda: si se cacheara, Populares y Búsqueda
+        // quedarían vacías hasta cerrar la app.
+        if (list.isEmpty()) throw Exception("No se pudo cargar el catálogo de series. Intenta de nuevo en unos minutos.")
         popularCache = list
         list
     }
@@ -164,6 +168,8 @@ abstract class FallenSubs :
                 .sortedByDescending { it.second }
                 .map { it.first }
                 .distinctBy { it.url }
+            // Igual que en el catálogo: no se guarda una lista vacía.
+            if (list.isEmpty()) throw Exception("No se pudo cargar la lista de proyectos recientes. Intenta de nuevo en unos minutos.")
             latestCache = list
             list
         }
