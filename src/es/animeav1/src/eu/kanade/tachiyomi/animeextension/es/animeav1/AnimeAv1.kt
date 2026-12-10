@@ -8,6 +8,7 @@ import aniyomi.lib.megaextractor.MegaExtractor
 import aniyomi.lib.megaextractor.MegaLink
 import aniyomi.lib.mp4uploadextractor.Mp4uploadExtractor
 import aniyomi.lib.pixeldrainextractor.PixelDrainExtractor
+import aniyomi.lib.playlistutils.PlaylistUtils
 import aniyomi.lib.streamtapeextractor.StreamTapeExtractor
 import aniyomi.lib.streamwishextractor.StreamWishExtractor
 import aniyomi.lib.universalextractor.UniversalExtractor
@@ -25,6 +26,7 @@ import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import keiyoushi.annotation.Source
 import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.bodyString
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
@@ -221,7 +223,10 @@ abstract class AnimeAv1 :
         return sortedWith(
             compareByDescending<Hoster> { it.hosterName.contains(language, true) }
                 .thenBy { runCatching { it.internalData.parseAs<HosterData>().downloadRank }.getOrDefault(Int.MAX_VALUE) }
-                .thenByDescending { it.hosterName.contains(server, true) },
+                .thenByDescending { it.hosterName.contains(server, true) }
+                // HLS al final: FFmpeg falla al saltar a cualquier segmento que no sea el primero,
+                // asi que no sirve para reanudar. Solo sube si es el servidor preferido.
+                .thenBy { it.hosterName.endsWith(" HLS") },
         )
     }
 
@@ -241,6 +246,7 @@ abstract class AnimeAv1 :
     private val megaExtractor by lazy { MegaExtractor(client) }
     private val unsExtractor by lazy { UnsExtractor(client, headers, baseUrl.toHttpUrl().host) }
     private val streamTapeExtractor by lazy { StreamTapeExtractor(client) }
+    private val playlistUtils by lazy { PlaylistUtils(client, headers) }
 
     private suspend fun serverVideoResolver(url: String, prefix: String, serverName: String): List<Video> {
         val host = url.toHttpUrlOrNull()?.host.orEmpty().lowercase(Locale.ROOT)
@@ -266,10 +272,7 @@ abstract class AnimeAv1 :
                 vidHideExtractor.videosFromUrl(url, videoNameGen = { "$prefix $name:$it" })
             }
             "yourupload" -> yourUploadExtractor.videoFromUrl(url, headers = headers, prefix = "$prefix ")
-            "player.zilla" -> {
-                val m3u = url.replace("play/", "m3u8/")
-                listOf(Video(videoUrl = m3u, videoTitle = "$prefix HLS"))
-            }
+            "player.zilla" -> hlsVideos(url, prefix)
             else -> universalExtractor.videosFromUrl(url, headers, prefix = "$prefix ")
         }
     }
@@ -306,10 +309,52 @@ abstract class AnimeAv1 :
         }
     }
 
+    // HLS (player.zilla): el Cloudflare del reproductor responde 403 a los segmentos si la peticion no
+    // parece venir de un navegador dentro del propio reproductor (exige los headers Sec-Fetch-*).
+    // Se envian los mismos headers para la playlist y los segmentos, y se comprueba el primer segmento
+    // para que un bloqueo se vea como error con su codigo HTTP en vez de quedarse cargando.
+    private suspend fun hlsVideos(url: String, prefix: String): List<Video> = withContext(Dispatchers.IO) {
+        val m3u = url.replace("play/", "m3u8/")
+        val hlsHeaders = headers.newBuilder()
+            .set("Accept", "*/*")
+            .set("Referer", url)
+            .set("Sec-Fetch-Site", "same-origin")
+            .set("Sec-Fetch-Mode", "cors")
+            .set("Sec-Fetch-Dest", "empty")
+            .build()
+
+        val playlistResponse = client.newCall(GET(m3u, hlsHeaders)).execute()
+        val playlistCode = playlistResponse.code
+        val playlist = playlistResponse.bodyString()
+        check(playlistCode in 200..299) { "HLS: la playlist respondio HTTP $playlistCode ($m3u)" }
+        check(playlist.trimStart().startsWith("#EXTM3U")) { "HLS: la respuesta no es una playlist ($m3u)" }
+
+        val firstSegment = playlist.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+            ?.let { m3u.toHttpUrl().resolve(it)?.toString() ?: it }
+        if (firstSegment != null) {
+            val segmentHeaders = hlsHeaders.newBuilder().set("Range", "bytes=0-1023").build()
+            val segmentCode = client.newCall(GET(firstSegment, segmentHeaders)).execute().use { it.code }
+            check(segmentCode in 200..299) { "HLS: el primer segmento respondio HTTP $segmentCode ($firstSegment)" }
+        }
+
+        // Los segmentos vienen con extension .html: FFmpeg los rechaza salvo que se le permita.
+        playlistUtils.extractFromHls(
+            m3u,
+            referer = url,
+            masterHeadersGen = { _, _ -> hlsHeaders },
+            videoHeadersGen = { _, _, _ -> hlsHeaders },
+            videoNameGen = { quality -> "$prefix HLS:$quality" },
+        ).map { it.copy(mpvArgs = it.mpvArgs + ("demuxer-lavf-o" to "allowed_extensions=ALL")) }
+    }
+
     private fun findServer(source: String): String? = if (source == "transfer" || source == "transfer.it") {
         "transfer"
     } else if (source == "mega" || source in MEGA_HOSTS) {
         "mega"
+    } else if (source == "hls") {
+        "player.zilla"
     } else {
         conventions.firstOrNull { (_, names) ->
             names.any { it.lowercase(Locale.ROOT) in source }
@@ -322,7 +367,7 @@ abstract class AnimeAv1 :
         "voe" to listOf("voe", "tubelessceliolymph", "simpulumlamerop", "urochsunloath", "nathanfromsubject", "yip.", "metagnathtuggers", "donaldlineelse"),
         "mp4upload" to listOf("mp4upload"),
         "pixeldrain" to listOf("pixeldrain"),
-        "player.zilla" to listOf("player.zilla"),
+        "player.zilla" to listOf("player.zilla", "zilla-networks"),
         "streamwish" to listOf("wishembed", "streamwish", "strwish", "wish", "Kswplayer", "Swhoi", "Multimovies", "Uqloads", "neko-stream", "swdyu", "iplayerhls", "streamgg"),
         "filelions" to listOf("filelions", "lion", "fviplions"),
         "doodstream" to listOf("doodstream", "dood.", "ds2play", "doods.", "ds2video", "dooood", "d000d", "d0000d"),
