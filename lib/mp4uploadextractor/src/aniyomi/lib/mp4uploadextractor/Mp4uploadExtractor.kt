@@ -20,7 +20,14 @@ class Mp4uploadExtractor(private val client: OkHttpClient) {
         val script = doc.selectFirst("script:containsData(eval):containsData(p,a,c,k,e,d)")?.data()
             ?.let(JsUnpacker::unpackAndCombine)
             ?: doc.selectFirst("script:containsData(player.src)")?.data()
-            ?: return emptyList()
+
+        if (script == null) {
+            // The embed now ships the stream directly in the <video> tag instead of a script.
+            val directUrl = doc.selectFirst("video[src]")?.attr("src")?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("video source[src]")?.attr("src")?.takeIf { it.isNotBlank() }
+                ?: return emptyList()
+            return listOf(Video(videoUrl = directUrl, videoTitle = "${prefix}Mp4Upload$suffix", headers = newHeaders))
+        }
 
         val videoUrl = script.substringAfter(".src(").substringBefore(")")
             .substringAfter("src:").substringAfter('"').substringBefore('"')
