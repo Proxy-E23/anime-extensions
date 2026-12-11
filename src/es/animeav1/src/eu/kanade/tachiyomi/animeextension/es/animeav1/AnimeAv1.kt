@@ -58,7 +58,7 @@ abstract class AnimeAv1 :
 
         private const val PREF_LANG_KEY = "preferred_language"
         private const val PREF_LANG_DEFAULT = "SUB"
-        private val PREF_LANG_ENTRIES = arrayOf("SUB", "All", "DUB")
+        private val PREF_LANG_ENTRIES = arrayOf("SUB only", "All", "DUB only")
         private val PREF_LANG_VALUES = arrayOf("SUB", "", "DUB")
 
         private const val PREF_SERVER_KEY = "preferred_server"
@@ -220,7 +220,13 @@ abstract class AnimeAv1 :
     override fun List<Hoster>.sortHosters(): List<Hoster> {
         val server = preferences.getString(PREF_SERVER_KEY, PREF_SERVER_DEFAULT)!!
         val language = preferences.getString(PREF_LANG_KEY, PREF_LANG_DEFAULT)!!
-        return sortedWith(
+        // Con SUB o DUB elegido solo se muestra ese idioma; si el episodio no lo tiene, se muestran todos.
+        val visible = if (language.isEmpty()) {
+            this
+        } else {
+            filter { it.hosterName.startsWith(language, true) }.ifEmpty { this }
+        }
+        return visible.sortedWith(
             compareByDescending<Hoster> { it.hosterName.contains(language, true) }
                 .thenBy { runCatching { it.internalData.parseAs<HosterData>().downloadRank }.getOrDefault(Int.MAX_VALUE) }
                 .thenByDescending { it.hosterName.contains(server, true) }
