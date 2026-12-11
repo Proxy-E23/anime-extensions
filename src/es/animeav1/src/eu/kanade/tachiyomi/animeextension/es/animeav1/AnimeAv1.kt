@@ -80,9 +80,9 @@ abstract class AnimeAv1 :
 
         private val MEGA_HOSTS = listOf("mega.nz", "mega.co.nz", "transfer.it")
 
-        // Orden en que se prueban las opciones de descarga; van antes que los servidores.
-        // Cuando 1Fichier y MP4Upload esten listos, agregarlos aqui: "1fichier", "mp4upload".
-        private val DOWNLOAD_PRIORITY = listOf("transfer", "mega")
+        // Orden en que se prueban los servidores de confianza. El resto va despues, en el orden del
+        // sitio, y HLS siempre al final.
+        private val SERVER_PRIORITY = listOf("transfer", "mega", "mp4upload", "voe")
 
         private val QUALITY_REGEX = Regex("""(\d+)p""")
         private val SERVER_REGEX = Regex("""\{\s*server\s*:\s*"([^"]*)"\s*,\s*url\s*:\s*"([^"]*)"\s*\}""")
@@ -188,9 +188,6 @@ abstract class AnimeAv1 :
 
         val dubServers = servers("DUB", DUB_REGEX)
         val subServers = servers("SUB", SUB_REGEX)
-        val downloadUrls = (processMatches(downloads, DUB_REGEX, "DUB") + processMatches(downloads, SUB_REGEX, "SUB"))
-            .map { it.first }
-            .toSet()
 
         return (dubServers + subServers).distinctBy { it.first to it.third }.map { (url, server, type) ->
             val matched = findServer(url.toHttpUrlOrNull()?.host.orEmpty().lowercase(Locale.ROOT))
@@ -201,8 +198,8 @@ abstract class AnimeAv1 :
                 "player.zilla" -> "HLS"
                 else -> SERVER_LIST.firstOrNull { it.equals(matched, true) } ?: server
             }
-            val downloadRank = matched?.let { DOWNLOAD_PRIORITY.indexOf(it) }
-                ?.takeIf { it >= 0 && url in downloadUrls }
+            val downloadRank = matched?.let { SERVER_PRIORITY.indexOf(it) }
+                ?.takeIf { it >= 0 }
                 ?: Int.MAX_VALUE
             Hoster(
                 hosterUrl = url,
