@@ -6,9 +6,9 @@ plugins {
 
 yuzono {
     name = "AniGram"
-    versionCode = 4
+    versionCode = 5
     contentWarning = ContentWarning.SAFE
-    libVersion = "17"
+    libVersion = "16"
 
     source {
         lang = "all"
