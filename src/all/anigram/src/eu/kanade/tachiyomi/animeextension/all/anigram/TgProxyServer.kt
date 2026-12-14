@@ -96,7 +96,12 @@ class TgProxyServer(puerto: Int = 0) : NanoHTTPD("127.0.0.1", puerto) {
     /** Sirve la foto de una portada: /cover/<chatId>/<mensajeId>. */
     private fun portada(ruta: String): Response = try {
         val partes = ruta.split("/")
-        val bytes = TdSession.bytesDePortada(partes[0].toLong(), partes[1].toLong())
+        val chatId = partes[0].toLong()
+        val mensajeId = partes[1].toLong()
+        val deUrl = partes.getOrNull(2).orEmpty().filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+        // Entradas viejas de la biblioteca traen la url sin identificador: se toma del catalogo
+        val fotoId = deUrl.ifEmpty { Catalogo.fotoDe(chatId, mensajeId) }
+        val bytes = TdSession.bytesDePortada(chatId, mensajeId, fotoId)
         newFixedLengthResponse(Status.OK, "image/jpeg", ByteArrayInputStream(bytes), bytes.size.toLong())
             .also { it.addHeader("Cache-Control", "max-age=86400") }
     } catch (t: Throwable) {

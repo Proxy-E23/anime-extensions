@@ -8,7 +8,7 @@ yuzono {
     name = "AniGram"
     versionCode = 4
     contentWarning = ContentWarning.SAFE
-    libVersion = "16"
+    libVersion = "17"
 
     source {
         lang = "all"

@@ -211,18 +211,41 @@ object TdSession {
         if (carpetaPortadas == null) carpetaPortadas = File(ctx.cacheDir, "anigram_portadas").also { it.mkdirs() }
     }
 
+    /** Tamaño de la foto que se usa como portada (unos 500 px, o el mas grande disponible). */
+    fun fotoElegida(foto: TdApi.Photo): TdApi.PhotoSize? {
+        val ordenadas = foto.sizes.sortedBy { maxOf(it.width, it.height) }
+        return ordenadas.firstOrNull { maxOf(it.width, it.height) >= 500 } ?: ordenadas.lastOrNull()
+    }
+
+    /** El nombre incluye el identificador de la foto: si la editan en Telegram, cambia y deja de coincidir. */
+    private fun archivoPortada(chatId: Long, mensajeId: Long, fotoId: String): File? = carpetaPortadas?.let { File(it, "${chatId}_${mensajeId}_$fotoId.jpg") }
+
+    /** Borra de la cache la portada de un mensaje (cualquier version de su foto). */
+    fun borrarPortada(chatId: Long, mensajeId: Long) {
+        val base = "${chatId}_$mensajeId"
+        carpetaPortadas?.listFiles()
+            ?.filter { it.name == "$base.jpg" || it.name.startsWith("${base}_") }
+            ?.forEach { it.delete() }
+    }
+
+    /** Borra todas las portadas guardadas y devuelve cuantas eran. */
+    fun limpiarPortadas(): Int = carpetaPortadas?.listFiles()?.count { it.delete() } ?: 0
+
     /**
      * Portada en tamaño medio (unos 500 px): se descarga una sola vez de Telegram y se guarda en disco;
-     * las siguientes veces se sirve de ahi, sin tocar la red.
+     * las siguientes veces se sirve de ahi, sin tocar la red. [fotoId] es el identificador de la foto
+     * que tiene el catalogo: si no coincide con lo guardado, se vuelve a descargar.
      */
-    fun bytesDePortada(chatId: Long, mensajeId: Long): ByteArray {
-        val archivo = carpetaPortadas?.let { File(it, "${chatId}_$mensajeId.jpg") }
-        if (archivo != null && archivo.length() > 0) return archivo.readBytes()
+    fun bytesDePortada(chatId: Long, mensajeId: Long, fotoId: String): ByteArray {
+        if (fotoId.isNotEmpty()) {
+            val conocida = archivoPortada(chatId, mensajeId, fotoId)
+            if (conocida != null && conocida.length() > 0) return conocida.readBytes()
+        }
         val msg = call(TdApi.GetMessage(chatId, mensajeId))
         val foto = (msg.content as? TdApi.MessagePhoto)?.photo ?: error("el mensaje no es una foto")
-        val ordenadas = foto.sizes.sortedBy { maxOf(it.width, it.height) }
-        val elegida = ordenadas.firstOrNull { maxOf(it.width, it.height) >= 500 }
-            ?: ordenadas.lastOrNull() ?: error("la foto no tiene tamanos")
+        val elegida = fotoElegida(foto) ?: error("la foto no tiene tamanos")
+        val archivo = archivoPortada(chatId, mensajeId, elegida.photo.remote.uniqueId)
+        if (archivo != null && archivo.length() > 0) return archivo.readBytes()
         val f = call(TdApi.DownloadFile(elegida.photo.id, 16, 0, 0, true), 60)
         val ruta = f.local.path
         if (ruta.isNullOrEmpty()) error("la portada no se descargo")

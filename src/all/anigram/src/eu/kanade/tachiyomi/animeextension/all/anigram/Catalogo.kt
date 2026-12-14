@@ -20,9 +20,13 @@ class Portada(
     val enlaceLetra: String,
     val mensajeId: Long,
     val chatId: Long,
+    /** Identificador de la foto en Telegram: cambia cuando editan la imagen. */
+    val fotoId: String = "",
 ) {
     /** Identificador estable que se guarda como url del anime. */
     val clave: String get() = "$enlaceLetra|$mensajeId"
+
+    fun conFoto(nuevo: String) = Portada(titulo, tipo, estado, episodios, fansub, descripcion, enlaceLetra, mensajeId, chatId, nuevo)
 }
 
 /** Estado guardado de un tema de letra: sus portadas y el ultimo mensaje visto. */
@@ -78,6 +82,11 @@ object Catalogo {
 
     fun buscarPorClave(clave: String): Portada? = synchronized(bloqueo) { estado?.flatMap { it.portadas }?.firstOrNull { it.clave == clave } }
 
+    /** Identificador de la foto que el catalogo tiene guardado para un mensaje ("" si no se conoce). */
+    fun fotoDe(chatId: Long, mensajeId: Long): String = synchronized(bloqueo) {
+        estado?.flatMap { it.portadas }?.firstOrNull { it.mensajeId == mensajeId && it.chatId == chatId }?.fotoId.orEmpty()
+    }
+
     /** Olvida la copia (memoria y archivo): la siguiente carga lee todo de nuevo. */
     fun invalidar() {
         synchronized(bloqueo) {
@@ -95,11 +104,11 @@ object Catalogo {
     private fun aJson(p: Portada): JSONObject = JSONObject()
         .put("t", p.titulo).put("ti", p.tipo).put("es", p.estado).put("ep", p.episodios)
         .put("fa", p.fansub).put("de", p.descripcion).put("en", p.enlaceLetra)
-        .put("id", p.mensajeId).put("ch", p.chatId)
+        .put("id", p.mensajeId).put("ch", p.chatId).put("fo", p.fotoId)
 
     private fun deJson(o: JSONObject): Portada = Portada(
         o.getString("t"), o.getString("ti"), o.getString("es"), o.getInt("ep"),
-        o.getString("fa"), o.getString("de"), o.getString("en"), o.getLong("id"), o.getLong("ch"),
+        o.getString("fa"), o.getString("de"), o.getString("en"), o.getLong("id"), o.getLong("ch"), o.optString("fo", ""),
     )
 
     private fun guardar() {
@@ -191,7 +200,7 @@ object Catalogo {
     // ---------- ficha ----------
 
     /** Primera linea = titulo; despues "Clave: valor". Sin "Episodios:" no se considera portada. */
-    fun parseFicha(texto: String, enlaceLetra: String, mensajeId: Long, chatId: Long = 0L): Portada? {
+    fun parseFicha(texto: String, enlaceLetra: String, mensajeId: Long, chatId: Long = 0L, fotoId: String = ""): Portada? {
         val lineas = texto.lines()
         val primera = lineas.indexOfFirst { it.isNotBlank() }
         if (primera < 0) return null
@@ -226,7 +235,7 @@ object Catalogo {
             i++
         }
         if (!tieneEpisodios) return null
-        return Portada(titulo, tipo, estado, episodios, fansub, descripcion, enlaceLetra, mensajeId, chatId)
+        return Portada(titulo, tipo, estado, episodios, fansub, descripcion, enlaceLetra, mensajeId, chatId, fotoId)
     }
 
     // ---------- catalogo ----------
@@ -288,9 +297,11 @@ object Catalogo {
         return Pair(msg.chatId, tema)
     }
 
+    private fun idDeFoto(c: TdApi.MessagePhoto): String = TdSession.fotoElegida(c.photo)?.photo?.remote?.uniqueId.orEmpty()
+
     private fun portadasDe(fotos: List<TdApi.Message>, enlace: String, chatId: Long): List<Portada> = fotos.mapNotNull { m ->
         val c = m.content as? TdApi.MessagePhoto ?: return@mapNotNull null
-        parseFicha(c.caption.text, enlace.trim(), m.id, chatId)
+        parseFicha(c.caption.text, enlace.trim(), m.id, chatId, idDeFoto(c))
     }
 
     /** Lee un tema de letra completo. */
@@ -403,6 +414,67 @@ object Catalogo {
                 "(${System.currentTimeMillis() - t0} ms)"
             ultimoResumen = "$resumen\n$detalle"
             return resumen
+        } finally {
+            refrescando.set(false)
+        }
+    }
+
+    private class FotosRevisadas(val estado: EstadoLetra, val cambiadas: Int, val linea: String)
+
+    /** Compara el identificador de cada foto de un tema con el guardado y borra de la cache las que cambiaron. */
+    private fun revisarFotos(previo: EstadoLetra): FotosRevisadas {
+        val t1 = System.currentTimeMillis()
+        return try {
+            val (chatId, tema) = ubicar(previo.enlace)
+            val actuales = HashMap<Long, String>()
+            for (m in buscarFotos(chatId, tema)) {
+                val c = m.content as? TdApi.MessagePhoto ?: continue
+                actuales[m.id] = idDeFoto(c)
+            }
+            var cambiadas = 0
+            val portadas = previo.portadas.map { p ->
+                val nuevo = actuales[p.mensajeId]
+                if (nuevo.isNullOrEmpty() || nuevo == p.fotoId) {
+                    p
+                } else {
+                    TdSession.borrarPortada(p.chatId, p.mensajeId)
+                    cambiadas++
+                    p.conFoto(nuevo)
+                }
+            }
+            FotosRevisadas(
+                EstadoLetra(previo.enlace, previo.ultimoId, portadas),
+                cambiadas,
+                "- ${previo.enlace} -> $cambiadas modificadas de ${portadas.size} (${System.currentTimeMillis() - t1} ms)",
+            )
+        } catch (t: Throwable) {
+            FotosRevisadas(previo, 0, "- ${previo.enlace} -> ERROR (se conserva lo anterior): ${t.message}")
+        }
+    }
+
+    /**
+     * Detecta fotos editadas sin releer las fichas ni descargar imagenes: lee los mensajes de foto de cada tema
+     * (unas pocas peticiones por pagina de 100) y solo las portadas cuyo identificador cambio se borran de la cache,
+     * para que se descarguen de nuevo cuando se vean.
+     */
+    fun recargarMiniaturas(enlaceCatalogo: String): String {
+        if (!refrescando.compareAndSet(false, true)) return "Ya hay una actualizacion en curso"
+        try {
+            val t0 = System.currentTimeMillis()
+            val previos = synchronized(bloqueo) {
+                if (estado == null) cargarDeDisco(enlaceCatalogo)
+                if (enlaceDelEstado != enlaceCatalogo.trim()) null else estado
+            } ?: return "Aun no hay catalogo guardado. Usa \"Recargar catalogo completo\""
+            val resultados = enParalelo(previos.map { previo -> { revisarFotos(previo) } })
+            val nuevo = resultados.map { it.estado }
+            val cambiadas = resultados.sumOf { it.cambiadas }
+            synchronized(bloqueo) { estado = nuevo }
+            guardar()
+            val detalle = StringBuilder()
+            resultados.forEach { detalle.append(it.linea).append("\n") }
+            val resumen = "Miniaturas: $cambiadas modificadas de ${aplanar(nuevo).size} (${System.currentTimeMillis() - t0} ms)"
+            ultimoResumen = "$resumen\n$detalle"
+            return ultimoResumen
         } finally {
             refrescando.set(false)
         }

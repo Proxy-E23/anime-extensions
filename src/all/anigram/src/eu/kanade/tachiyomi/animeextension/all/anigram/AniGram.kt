@@ -203,9 +203,28 @@ abstract class AniGram :
             dialogo("Novedades", texto)
         }
         boton(
+            "btn_miniaturas",
+            "Recargar miniaturas",
+            "Detecta las fotos editadas y borra solo esas de la cache (no relee las fichas)",
+        ) {
+            val estado = asegurarCliente()
+            val texto = if (estado != "Ready") {
+                "TDLib no esta listo. Estado: $estado"
+            } else {
+                try {
+                    preparar()
+                    iniciarServidor()
+                    Catalogo.recargarMiniaturas(enlaceCatalogo())
+                } catch (t: Throwable) {
+                    "ERROR: ${t.javaClass.simpleName}: ${t.message}"
+                }
+            }
+            dialogo("Miniaturas", texto)
+        }
+        boton(
             "btn_recargar",
             "Recargar catalogo completo",
-            "Borra la copia guardada y lo lee todo de nuevo (por si editaste o borraste portadas)",
+            "Borra la copia guardada y las miniaturas, y lo lee todo de nuevo (por si editaste o borraste portadas)",
         ) {
             val estado = asegurarCliente()
             val texto = if (estado != "Ready") {
@@ -215,8 +234,9 @@ abstract class AniGram :
                     preparar()
                     iniciarServidor()
                     Catalogo.invalidar()
+                    val borradas = TdSession.limpiarPortadas()
                     Catalogo.cargarTodo(enlaceCatalogo())
-                    Catalogo.ultimoResumen
+                    "Miniaturas borradas de la cache: $borradas\n" + Catalogo.ultimoResumen
                 } catch (t: Throwable) {
                     "ERROR: ${t.javaClass.simpleName}: ${t.message}"
                 }
@@ -280,7 +300,9 @@ abstract class AniGram :
         anime.author = p.fansub.ifBlank { null }
         anime.description = p.descripcion.ifBlank { null }
         val puerto = TdSession.puerto().takeIf { it > 0 } ?: 8765
-        anime.thumbnail_url = "http://127.0.0.1:$puerto/cover/${p.chatId}/${p.mensajeId}"
+        // El identificador de la foto va en la url: si editan la imagen la url cambia y la app no usa su copia vieja
+        val foto = if (p.fotoId.isNotEmpty()) "/${p.fotoId}" else ""
+        anime.thumbnail_url = "http://127.0.0.1:$puerto/cover/${p.chatId}/${p.mensajeId}$foto"
     }
 
     private fun aSAnime(p: Portada): SAnime = SAnime.create().also { llenar(it, p) }
