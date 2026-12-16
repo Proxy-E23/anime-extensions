@@ -1083,7 +1083,7 @@ abstract class NyaaTorrent :
             val totalSize = sumSizeTexts(
                 rows.mapNotNull { it.select("td:nth-child(4)").text().trim().takeIf { s -> s.isNotEmpty() } },
             )
-            anime.genre = "↑ Seeders: $totalSeeders, ↓ Leechers: $totalLeechers, Tamaño: $totalSize, Group"
+            anime.genre = "↑ Seeders: $totalSeeders, ↓ Leechers: $totalLeechers, Tamaño: $totalSize"
             anime.thumbnail_url = NyaaCovers.groupUrl(groupMode)
 
             // Extraer query de la URL para mostrarlo en la descripción
@@ -1162,7 +1162,7 @@ abstract class NyaaTorrent :
                     recipe
                 }
                 anime.genre = listOfNotNull(
-                    "${anime.genre}, Batch",
+                    anime.genre,
                     mal?.seasonTag,
                     mal?.genres?.joinToString(", ")?.ifEmpty { null },
                 ).joinToString(", ")
