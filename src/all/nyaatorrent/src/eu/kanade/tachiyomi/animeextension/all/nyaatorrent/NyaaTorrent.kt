@@ -656,7 +656,7 @@ abstract class NyaaTorrent :
     // El sufijo "::e/::c/::d" manda sobre el filtro "Estado de emisión"; su opción "Automático (MyAnimeList)"
     // (la de por defecto) equivale a añadir "::mal" a la búsqueda.
     private fun parseGroupRequest(rawQuery: String, filters: AnimeFilterList): GroupRequest? {
-        val panelMode = filters.filterIsInstance<GroupModeFilter>().firstOrNull()?.state ?: GROUP_MODE_ALL
+        val panelMode = filters.filterIsInstance<GroupModeFilter>().firstOrNull()?.state?.let { groupModeFromPanel(it) } ?: GROUP_MODE_ALL
         val options = parseSyntheticOptions(rawQuery, filters)
         val query = options.query
         val status = options.status
@@ -765,8 +765,11 @@ abstract class NyaaTorrent :
         }
         lastBarQuery = bar
         field.state = effective
-        val isDbatch = filters.filterIsInstance<SyntheticTypeFilter>().firstOrNull()?.state == SYNTH_DBATCH
-        return if (isDbatch) toDbatchQuery(effective) else effective
+        return when (filters.filterIsInstance<SyntheticTypeFilter>().firstOrNull()?.state) {
+            SYNTH_DBATCH -> toDbatchQuery(effective)
+            SYNTH_SINGLE -> toCustomTorrentQuery(effective)
+            else -> effective
+        }
     }
 
     // "2170358", "2170358::1-12--5" o un enlace de Nyaa (con o sin "::rango") → "dbatch:ID[::rango]".
@@ -789,12 +792,31 @@ abstract class NyaaTorrent :
         return dbatch + tail
     }
 
+    // "2120705" o un enlace de Nyaa (con sufijos opcionales) → "torrent:ID ...". Si ya trae un prefijo
+    // escrito a mano, se respeta tal cual.
+    private fun toCustomTorrentQuery(text: String): String {
+        val prefixes = listOf(PREFIX_TORRENT, PREFIX_DBATCH, PREFIX_GROUP, PREFIX_GROUP_LATEST, PREFIX_GROUP_ORIGINAL)
+        if (text.isBlank() || prefixes.any { text.startsWith(it) }) return text
+        val trimmed = text.trim()
+        val main = splitSuffixes(trimmed).query
+        val tail = trimmed.substring(main.length).trim().let { if (it.isEmpty()) "" else " $it" }
+        val id = extractTorrentId(main)
+            ?: throw Exception("Para personalizar un torrent escribe su ID o su enlace de Nyaa (ej. 2120705).")
+        return "$PREFIX_TORRENT$id$tail"
+    }
+
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = searchResolved(page, resolveSearchQuery(query, filters), filters)
 
     private suspend fun searchResolved(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         val groupRequest = parseGroupRequest(query, filters)
         val looseTorrentId = extractTorrentId(query)
         return when {
+            query.startsWith(PREFIX_TORRENT) -> {
+                val options = parseSyntheticOptions(query, filters)
+                val id = extractTorrentId(options.query.removePrefix(PREFIX_TORRENT))
+                    ?: throw Exception("Para personalizar un torrent escribe su ID o su enlace de Nyaa (ej. 2120705).")
+                customTorrentEntries(client.get("$baseUrl/view/$id", headers).useAsJsoup(), id, options)
+            }
             query.startsWith(PREFIX_SEARCH) -> {
                 val id = query.removePrefix(PREFIX_SEARCH).trim()
                 searchAnimeByIdParse(client.get("$baseUrl/view/$id", headers).useAsJsoup(), id)
@@ -896,17 +918,9 @@ abstract class NyaaTorrent :
         }
     }
 
-    // Igual que en group: ::mal=ID fuerza un anime, ::mal (o el Automático del panel) empareja con MAL y, si no
-    // hay coincidencia clara, devuelve varios candidatos para elegir. ::N=... manda sobre cualquier título.
-    private suspend fun dbatchRangeEntries(
-        torrentId: String,
-        indices: String,
-        rangeSpec: String,
-        torrentTitle: String,
-        options: SyntheticOptions?,
-    ): List<SAnime> {
-        val cleanTitle = cleanBatchTitle(torrentTitle)
-        val customName = options?.name
+    // Resuelve las coincidencias de MAL de un sintético: ::mal=ID fuerza un anime, ::mal (o el Automático del
+    // panel) empareja por texto y, si no hay coincidencia clara, devuelve varios candidatos. Sin MAL → [null].
+    private suspend fun resolveMalMatches(searchText: String, options: SyntheticOptions?): List<MalAnime?> {
         var matches: List<MalAnime?> = listOf(null)
         if (options != null && options.malRequested && !(options.malQuiet && malHeaders() == null)) {
             try {
@@ -916,7 +930,7 @@ abstract class NyaaTorrent :
                         ?: throw Exception("No se pudo leer el anime $malId de MyAnimeList. Revisa el ID y tu Client ID en Ajustes.")
                     matches = listOf(mal)
                 } else {
-                    val match = withContext(Dispatchers.IO) { findMalMatch(customName ?: cleanTitle) }
+                    val match = withContext(Dispatchers.IO) { findMalMatch(searchText) }
                     val best = match.best
                     matches = when {
                         best != null -> listOf(best)
@@ -930,6 +944,93 @@ abstract class NyaaTorrent :
                 if (!options.malQuiet) throw e
             }
         }
+        return matches
+    }
+
+    // "Personalizar torrent": un torrent completo (película, batch que no se divide...) con título limpio y,
+    // si se pide, los datos de MAL. La lista de episodios es la de siempre para un torrent suelto.
+    private suspend fun customTorrentEntries(document: Document, torrentId: String, options: SyntheticOptions): AnimesPage {
+        val torrentTitle = torrentPageTitle(document).ifEmpty { "Torrent $torrentId" }
+        val cleanTitle = cleanBatchTitle(torrentTitle)
+        val customName = options.name
+        val matches = resolveMalMatches(customName ?: cleanTitle, options)
+        val base = parseDetails(document)
+        val repeated = matches.filterNotNull().groupingBy { it.title }.eachCount()
+        val animes = matches.map { mal ->
+            val title = when {
+                customName != null -> customName
+                mal == null -> cleanTitle
+                (repeated[mal.title] ?: 0) > 1 -> "${mal.title} (${mal.year ?: "?"})"
+                else -> mal.title
+            }
+            buildCustomTorrentAnime(torrentId, title, mal, options, base)
+        }
+        return AnimesPage(animes, false)
+    }
+
+    // La url lleva "custom=1" (marca de torrent personalizado), &mal=ID, &gstatus= y &name=, igual que en dbatch.
+    private fun buildCustomTorrentAnime(torrentId: String, title: String, mal: MalAnime?, options: SyntheticOptions, base: SAnime): SAnime {
+        val manualStatus = options.status
+        val statusParam = if (manualStatus != SAnime.UNKNOWN) "&gstatus=$manualStatus" else ""
+        val malParam = if (mal != null) "&mal=${mal.id}" else ""
+        val nameParam = options.name?.let { "&name=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
+        val malStatus = mal?.let { malStatusToSAnime(it.status) } ?: SAnime.UNKNOWN
+        return SAnime.create().apply {
+            this.title = title
+            url = "/view/$torrentId?custom=1$malParam$statusParam$nameParam"
+            thumbnail_url = mal?.picture ?: base.thumbnail_url
+            status = if (malStatus != SAnime.UNKNOWN) malStatus else manualStatus
+            description = base.description
+        }
+    }
+
+    private fun urlParam(url: String, key: String): String? = url.substringAfter("?", "")
+        .split("&")
+        .firstOrNull { it.startsWith("$key=") }
+        ?.substringAfter("=")
+        ?.takeIf { it.isNotEmpty() }
+
+    // Detalles de un torrent personalizado (url con custom=1). Igual que en group y dbatch, MyAnimeList manda
+    // sobre el estado manual (::e / ::c), que queda de respaldo.
+    private fun applyCustomTorrentDetails(anime: SAnime, location: String, torrentId: String) {
+        val malId = malIdFromUrl(location)
+        val mal = malId?.let { malDetails(it) }
+        val manualStatus = groupStatusFromUrl(location)
+        val malStatus = mal?.let { malStatusToSAnime(it.status) } ?: SAnime.UNKNOWN
+        anime.status = if (malStatus != SAnime.UNKNOWN) malStatus else manualStatus
+        val customName = urlParam(location, "name")?.let { URLDecoder.decode(it, "UTF-8") }
+        val recipe = buildString {
+            append(torrentId)
+            if (customName != null) append(" ::N=$customName")
+            if (malId != null) append(" ::mal=$malId")
+            append(groupStatusSuffix(manualStatus))
+        }
+        anime.description = if (mal != null) {
+            listOfNotNull("[MyAnimeList](https://myanimelist.net/anime/${mal.id})", cleanMalSynopsis(mal.synopsis), "`$recipe`")
+                .joinToString("\n\n")
+        } else {
+            listOfNotNull(anime.description, "`$recipe`").joinToString("\n\n")
+        }
+        // Se conservan las etiquetas del torrent (seeders, leechers, tamaño) y se añaden las de MAL.
+        anime.genre = listOfNotNull(anime.genre, mal?.seasonTag, mal?.genres?.joinToString(", ")?.ifEmpty { null })
+            .joinToString(", ")
+            .ifEmpty { null }
+        mal?.studios?.joinToString(", ")?.ifEmpty { null }?.let { anime.author = it }
+        mal?.picture?.let { anime.thumbnail_url = it }
+    }
+
+    // Igual que en group: ::mal=ID fuerza un anime, ::mal (o el Automático del panel) empareja con MAL y, si no
+    // hay coincidencia clara, devuelve varios candidatos para elegir. ::N=... manda sobre cualquier título.
+    private suspend fun dbatchRangeEntries(
+        torrentId: String,
+        indices: String,
+        rangeSpec: String,
+        torrentTitle: String,
+        options: SyntheticOptions?,
+    ): List<SAnime> {
+        val cleanTitle = cleanBatchTitle(torrentTitle)
+        val customName = options?.name
+        val matches = resolveMalMatches(customName ?: cleanTitle, options)
         val repeated = matches.filterNotNull().groupingBy { it.title }.eachCount()
         return matches.map { mal ->
             val title = when {
@@ -1180,6 +1281,7 @@ abstract class NyaaTorrent :
                     RegexOption.IGNORE_CASE,
                 )
                 imageRegex.find(desc)?.let { anime.thumbnail_url = it.value }
+                if (location.contains("custom=1")) applyCustomTorrentDetails(anime, location, torrentId)
             }
         }
         return anime
@@ -1973,26 +2075,34 @@ abstract class NyaaTorrent :
     }
 
     // Reemplaza a la casilla "Agrupar resultados": solo se agrupa o se divide un batch cuando se elige a propósito.
-    // El orden de las opciones coincide con SYNTH_NORMAL (0), SYNTH_GROUP (1) y SYNTH_DBATCH (2).
+    // El orden de las opciones coincide con SYNTH_NORMAL (0), SYNTH_GROUP (1), SYNTH_DBATCH (2) y SYNTH_SINGLE (3).
     private class SyntheticTypeFilter :
         AnimeFilter.Select<String>(
             "Tipo de sintético",
-            arrayOf("Búsqueda normal", "Agrupar episodios", "Dividir batch (dbatch)"),
+            arrayOf("Búsqueda normal", "Agrupar episodios", "Dividir batch (dbatch)", "Personalizar torrent"),
         )
 
     // Texto del sintético (ver resolveSearchQuery): con "Agrupar" es la búsqueda; con "dbatch", el ID o enlace
     // del torrent con el rango opcional ("2170358::1-12--5").
     private class GroupQueryFilter : AnimeFilter.Text("Búsqueda o ID::rango")
 
+    // El menú empieza por "Priorizar nuevas versiones" (la opción por defecto). Por eso la posición del menú
+    // NO coincide con GROUP_MODE_*: se traduce con groupModeFromPanel.
     private class GroupModeFilter :
         AnimeFilter.Select<String>(
             "Modo de agrupación",
             arrayOf(
-                "Agrupar todos los episodios",
                 "Priorizar nuevas versiones de un episodio",
+                "Agrupar todos los episodios",
                 "Ignorar las nuevas versiones de un episodio",
             ),
         )
+
+    private fun groupModeFromPanel(position: Int): Int = when (position) {
+        0 -> GROUP_MODE_LATEST
+        2 -> GROUP_MODE_ORIGINAL
+        else -> GROUP_MODE_ALL
+    }
 
     // La primera opción (0) no es un estado: equivale a escribir "::mal" y es la opción por defecto.
     // Las otras tres son estados manuales: índice 1 = UNKNOWN, 2 = ONGOING, 3 = COMPLETED (índice - 1).
@@ -2034,11 +2144,13 @@ abstract class NyaaTorrent :
         const val PREFIX_GROUP_LATEST = "group1:"
         const val PREFIX_GROUP_ORIGINAL = "group2:"
         const val PREFIX_DBATCH = "dbatch:"
+        const val PREFIX_TORRENT = "torrent:"
 
         private const val GROUP_MODE_ALL = 0
         private const val PANEL_STATUS_MAL = 0
         private const val SYNTH_GROUP = 1
         private const val SYNTH_DBATCH = 2
+        private const val SYNTH_SINGLE = 3
         private const val GROUP_MODE_LATEST = 1
         private const val GROUP_MODE_ORIGINAL = 2
 
