@@ -1,14 +1,8 @@
 package eu.kanade.tachiyomi.animeextension.all.nyaatorrent
 
-import android.widget.Toast
-import androidx.preference.EditTextPreference
-import androidx.preference.ListPreference
-import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
-import androidx.preference.SwitchPreferenceCompat
 import aniyomi.lib.filenameutils.FilenameUtils
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
-import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
@@ -29,7 +23,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Headers
 import okhttp3.HttpUrl
-import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -38,8 +31,6 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
-import java.util.zip.GZIPInputStream
-import java.util.zip.GZIPOutputStream
 import kotlin.coroutines.cancellation.CancellationException
 
 @Source
@@ -54,6 +45,9 @@ abstract class NyaaTorrent :
     private val isSukebei: Boolean get() = name.contains("sukebe", ignoreCase = true)
 
     private val defaultUrl: String get() = if (isSukebei) "https://sukebei.nyaa.si" else "https://nyaa.si"
+
+    // Categoría por defecto: "Todas" (1_0) en Nyaa y "Anime" (1_1) en Sukebei.
+    private val defaultCategoryParam: String get() = if (isSukebei) "1_1" else "1_0"
 
     // Dominio personalizable desde Ajustes. Con getter (no lazy) para que el cambio aplique
     // sin reiniciar. El valor del DSL solo se usa como metadato y para el deeplink.
@@ -70,15 +64,27 @@ abstract class NyaaTorrent :
 
     // ============================== Shared ===============================
     private val animeSelector = "table.torrent-list tbody tr"
+    private val animeTitleLinkSelector = "td:nth-child(2) a:not(.comments)"
     private val animeNextPageSelector = "ul.pagination a[rel='next']"
     private val videoExtensions = setOf("mkv", "mp4", "avi", "ogm", "wmv", "ts", "m2ts", "flv")
 
     private fun animeFromElement(element: Element): SAnime {
         val anime = SAnime.create()
         anime.setUrlWithoutDomain(element.select("td:nth-child(2) a").attr("href"))
-        anime.title = element.select("td:nth-child(2) a:not(.comments)").attr("title")
+        anime.title = element.select(animeTitleLinkSelector).attr("title")
         return anime
     }
+
+    // Datos de la página de un torrent (/view/ID).
+    private fun magnetOf(document: Document): String = document.selectFirst("a[href^='magnet:']")?.attr("href").orEmpty()
+
+    private fun torrentDateOf(document: Document): Long = parseDate(document.select("div.panel-body > div:nth-child(1) > div:nth-child(4)").text())
+
+    private fun torrentSizeOf(document: Document): String = document.select("div.panel-body > div:nth-child(4) > div:nth-child(2)").text()
+
+    private fun seedersOf(document: Document): String = document.select("div.panel-body > div:nth-child(2) > div:nth-child(4)").text()
+
+    private fun leechersOf(document: Document): String = document.select("div.panel-body > div:nth-child(3) > div:nth-child(4) > span").text()
 
     // ======================== Resolution filtering =========================
     // Detecta menciones de resolución en un título o nombre de archivo.
@@ -120,15 +126,13 @@ abstract class NyaaTorrent :
 
     // ============================== Popular ===============================
     override suspend fun getPopularAnime(page: Int): AnimesPage {
-        val categoryParam = if (!isSukebei) "1_0" else "1_1"
-        val document = client.get("$baseUrl/?f=0&c=$categoryParam&p=$page&s=seeders&o=desc", headers).useAsJsoup()
+        val document = client.get("$baseUrl/?f=0&c=$defaultCategoryParam&p=$page&s=seeders&o=desc", headers).useAsJsoup()
         return parseAnimeList(document)
     }
 
     // =============================== Latest ===============================
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        val categoryParam = if (!isSukebei) "1_0" else "1_1"
-        val document = client.get("$baseUrl/?f=0&c=$categoryParam&p=$page", headers).useAsJsoup()
+        val document = client.get("$baseUrl/?f=0&c=$defaultCategoryParam&p=$page", headers).useAsJsoup()
         return parseAnimeList(document)
     }
 
@@ -146,36 +150,7 @@ abstract class NyaaTorrent :
     // 1) Se toma del primer resultado de la búsqueda (el nombre real de la publicación).
     // 2) Solo se acepta si contiene todas las palabras de la búsqueda; si no (o si la petición
     //    falla), se usa el texto de la búsqueda ya limpio.
-    private val queryExclusionRegex = Regex("""(?:^|\s)-(?:"[^"]*"|\S+)""")
-    private val queryBracketRegex = Regex("""\[[^\]]*]""")
     private val torrentTagRegex = Regex("""\[[^\]]*]|\{[^}]*\}|\([^)]*\)""")
-    private val nonWordRegex = Regex("""[^\p{L}\p{N}]+""")
-
-    // Grupos conocidos: solo se descartan si van al principio de la búsqueda.
-    private val knownGroupNames = setOf("erai-raws", "subsplease", "judas", "ember", "toonshub", "yameii")
-
-    // Palabras técnicas que no forman parte del nombre de la serie.
-    private val queryNoiseWords = setOf(
-        "480p", "540p", "576p", "720p", "1080p", "1440p", "2160p", "4k", "uhd",
-        "avc", "x264", "h264", "h.264", "hevc", "x265", "h265", "h.265", "av1", "10bit", "8bit",
-        "web-dl", "webdl", "webrip", "bluray", "blu-ray", "bdrip",
-        "aac", "flac", "eac3", "ac3", "opus",
-        "multisub", "multisubs", "multi-sub", "multi-subs", "eng-subs", "dual-audio", "batch",
-    )
-
-    // Texto de la búsqueda sin exclusiones (-hevc, -"season 2"), etiquetas [..], comillas,
-    // grupo inicial ni palabras técnicas.
-    private fun cleanGroupQuery(query: String): String {
-        val words = query
-            .replace(queryExclusionRegex, " ")
-            .replace(queryBracketRegex, " ")
-            .replace("\"", " ")
-            .split(whitespaceRegex)
-            .filter { it.isNotEmpty() }
-        val first = words.firstOrNull()?.lowercase()
-        val withoutGroup = if (first != null && first in knownGroupNames) words.drop(1) else words
-        return withoutGroup.filterNot { it.lowercase() in queryNoiseWords }.joinToString(" ")
-    }
 
     // Nombre de la serie a partir del título de un torrent:
     // "[Erai-raws] Kusuriya no Hitorigoto 3rd Season - 01v2 [1080p ...]" -> "Kusuriya no Hitorigoto 3rd Season".
@@ -192,7 +167,7 @@ abstract class NyaaTorrent :
 
     private fun titleMatchesQuery(title: String, query: String): Boolean {
         val haystack = title.lowercase()
-        return query.lowercase().split(nonWordRegex).filter { it.isNotEmpty() }.all { haystack.contains(it) }
+        return malTokens(query).all { haystack.contains(it) }
     }
 
     private fun chooseGroupTitle(query: String, firstResultTitle: String?): String {
@@ -201,266 +176,41 @@ abstract class NyaaTorrent :
         return if (fromResults.isNotEmpty() && titleMatchesQuery(fromResults, fromQuery)) fromResults else fromQuery
     }
 
-    private suspend fun groupTitle(query: String, encodedQuery: String, categoryParam: String): String = try {
-        val searchUrl = "$baseUrl/?f=0&c=$categoryParam&s=id&o=desc&q=$encodedQuery&p=1"
-        val document = client.get(searchUrl, headers).useAsJsoup()
-        val firstTitle = document.selectFirst("$animeSelector td:nth-child(2) a:not(.comments)")?.attr("title")
-        chooseGroupTitle(query, firstTitle)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        chooseGroupTitle(query, null)
+    private suspend fun groupTitle(query: String, encodedQuery: String, categoryParam: String): String {
+        val firstTitle = tryOrNull {
+            val searchUrl = "$baseUrl/?f=0&c=$categoryParam&s=id&o=desc&q=$encodedQuery&p=1"
+            val document = client.get(searchUrl, headers).useAsJsoup()
+            document.selectFirst("$animeSelector $animeTitleLinkSelector")?.attr("title")
+        }
+        return chooseGroupTitle(query, firstTitle)
     }
 
     // ======================= MyAnimeList (API oficial v2) =======================
-    // Solo datos públicos: basta el Client ID en el header X-MAL-CLIENT-ID, sin login de usuario.
-    // Sirve para emparejar el sintético con su anime de MAL, leer su estado de emisión real
-    // ("currently_airing" / "finished_airing") y traer portada, géneros y estudio.
-    private data class MalAnime(
-        val id: Int,
-        val title: String,
-        val altTitles: List<String>,
-        val status: String?,
-        val numEpisodes: Int,
-        val startDate: String?,
-        val endDate: String?,
-        val mediaType: String?,
-        val picture: String?,
-        val synopsis: String?,
-        val genres: List<String>,
-        val studios: List<String>,
-        val seasonName: String?,
-        val seasonYear: Int?,
-    ) {
-        val allTitles: List<String> get() = listOf(title) + altTitles
-        val year: String? get() = startDate?.take(4)?.takeIf { it.length == 4 }
-
-        // Etiqueta "Otoño 2026". MAL manda start_season; si falta se deduce del mes de start_date
-        // (invierno ene-mar, primavera abr-jun, verano jul-sep, otoño oct-dic). Sin mes, solo el año.
-        val seasonTag: String?
-            get() {
-                val month = startDate?.takeIf { it.length >= 7 }?.substring(5, 7)?.toIntOrNull()
-                val season = seasonName ?: month?.let {
-                    when (it) {
-                        in 1..3 -> "winter"
-                        in 4..6 -> "spring"
-                        in 7..9 -> "summer"
-                        else -> "fall"
-                    }
-                }
-                val label = when (season) {
-                    "winter" -> "Invierno"
-                    "spring" -> "Primavera"
-                    "summer" -> "Verano"
-                    "fall" -> "Otoño"
-                    else -> null
-                }
-                val yearText = seasonYear?.toString() ?: year
-                return if (label != null && yearText != null) "$label $yearText" else yearText
-            }
+    // El cliente y los datos de MAL viven en Mal.kt. Aquí solo se conecta con los Ajustes y la caché.
+    private val malClient: MalClient by lazy {
+        MalClient(client, { preferences.getString(PREF_MAL_CLIENT_ID_KEY, "").orEmpty() }, torrentCache)
     }
 
-    private data class MalMatch(val best: MalAnime?, val candidates: List<MalAnime>)
-
-    private val groupCategoryParam: String get() = if (!isSukebei) "1_0" else "1_1"
-
-    // Temporada escrita como "S2", "Season 2" o "2nd Season".
-    private val seasonRegex = Regex("""(?i)\b(?:s0?(\d{1,2})|season\s*0?(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+season)\b""")
-
-    private fun seasonNumber(match: MatchResult): Int? = (1..3).firstNotNullOfOrNull { match.groupValues[it].toIntOrNull() }
-
-    private fun extractSeason(text: String): Pair<String, Int?> {
-        val match = seasonRegex.find(text) ?: return text to null
-        val cleaned = text.removeRange(match.range).replace(whitespaceRegex, " ").trim()
-        return cleaned to seasonNumber(match)
-    }
-
-    private fun malSeasonOf(mal: MalAnime): Int = mal.allTitles.firstNotNullOfOrNull { title -> seasonRegex.find(title)?.let { seasonNumber(it) } } ?: 1
-
-    private fun ordinal(n: Int): String = when {
-        n % 100 in 11..13 -> "${n}th"
-        n % 10 == 1 -> "${n}st"
-        n % 10 == 2 -> "${n}nd"
-        n % 10 == 3 -> "${n}rd"
-        else -> "${n}th"
-    }
-
-    private fun malTokens(text: String): List<String> = text.lowercase().split(nonWordRegex).filter { it.isNotEmpty() }
-
-    private fun malStatusToSAnime(status: String?): Int = when (status) {
-        "currently_airing" -> SAnime.ONGOING
-        "finished_airing" -> SAnime.COMPLETED
-        else -> SAnime.UNKNOWN
-    }
-
-    private fun malStatusLabel(status: String?): String? = when (status) {
-        "currently_airing" -> "en emisión"
-        "finished_airing" -> "finalizado"
-        "not_yet_aired" -> "próximamente"
-        else -> null
-    }
-
-    private fun malSummaryLine(mal: MalAnime): String = listOfNotNull(
-        "MyAnimeList: ${mal.title}",
-        mal.year,
-        mal.mediaType?.uppercase(),
-        malStatusLabel(mal.status),
-        mal.numEpisodes.takeIf { it > 0 }?.let { "$it episodios" },
-    ).joinToString(" · ")
-
-    // MAL suele cerrar la sinopsis con "(Source: ...)" o "[Written by MAL Rewrite]": se recorta.
-    private val malSynopsisTailRegex = Regex("""(?i)\s*(?:\[Written by MAL Rewrite]|\(Sources?:[^)]*\))\s*$""")
-
-    private fun cleanMalSynopsis(synopsis: String?): String? {
-        var text = synopsis?.replace("\r\n", "\n")?.trim() ?: return null
-        while (true) {
-            val cleaned = text.replace(malSynopsisTailRegex, "").trim()
-            if (cleaned == text) break
-            text = cleaned
-        }
-        return text.ifEmpty { null }
-    }
-
-    private fun malIdFromUrl(url: String): Int? = url.substringAfter("&mal=", "").substringBefore("&").toIntOrNull()
-
-    private fun malHeaders(): Headers? {
-        val clientId = preferences.getString(PREF_MAL_CLIENT_ID_KEY, "")?.trim().orEmpty()
-        if (clientId.isEmpty()) return null
-        return Headers.Builder()
-            .add("X-MAL-CLIENT-ID", clientId)
-            .add("User-Agent", MAL_USER_AGENT)
-            .build()
-    }
-
-    private fun JSONObject.stringOrNull(key: String): String? = if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
-
-    private fun JSONObject.namesOf(key: String): List<String> {
-        val array = optJSONArray(key) ?: return emptyList()
-        return (0 until array.length()).mapNotNull { array.optJSONObject(it)?.stringOrNull("name") }
-    }
-
-    private fun parseMalAnime(node: JSONObject): MalAnime {
-        val alternative = node.optJSONObject("alternative_titles")
-        val synonyms = alternative?.optJSONArray("synonyms")
-        val altTitles = buildList {
-            alternative?.stringOrNull("en")?.let { add(it) }
-            alternative?.stringOrNull("ja")?.let { add(it) }
-            if (synonyms != null) {
-                for (i in 0 until synonyms.length()) {
-                    synonyms.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
-                }
-            }
-        }
-        val picture = node.optJSONObject("main_picture")
-        val startSeason = node.optJSONObject("start_season")
-        return MalAnime(
-            id = node.getInt("id"),
-            title = node.getString("title"),
-            altTitles = altTitles,
-            status = node.stringOrNull("status"),
-            numEpisodes = node.optInt("num_episodes", 0),
-            startDate = node.stringOrNull("start_date"),
-            endDate = node.stringOrNull("end_date"),
-            mediaType = node.stringOrNull("media_type"),
-            picture = picture?.stringOrNull("large") ?: picture?.stringOrNull("medium"),
-            synopsis = node.stringOrNull("synopsis"),
-            genres = node.namesOf("genres"),
-            studios = node.namesOf("studios"),
-            seasonName = startSeason?.stringOrNull("season"),
-            seasonYear = startSeason?.optInt("year", 0)?.takeIf { it > 0 },
-        )
-    }
-
-    // Busca en MAL. Lanza una excepción con mensaje claro si falta el Client ID o MAL rechaza la petición.
-    private fun searchMal(query: String): List<MalAnime> {
-        val headers = malHeaders() ?: throw Exception(MAL_MISSING_CLIENT_ID)
-        val text = query.trim().take(64)
-        if (text.length < 3) return emptyList()
-        val url = "$MAL_API/anime?q=${URLEncoder.encode(text, "UTF-8")}&limit=$MAL_SEARCH_LIMIT&nsfw=true&fields=$MAL_SEARCH_FIELDS"
-        val body = client.newCall(GET(url, headers)).execute().use { response ->
-            if (!response.isSuccessful) throw Exception("MyAnimeList respondió ${response.code}. Revisa tu Client ID en Ajustes.")
-            response.body.string()
-        }
-        val data = JSONObject(body).optJSONArray("data") ?: return emptyList()
-        return (0 until data.length()).mapNotNull { index ->
-            data.optJSONObject(index)?.optJSONObject("node")?.let { runCatching { parseMalAnime(it) }.getOrNull() }
-        }
-    }
-
-    // Empareja el texto de la búsqueda con MAL. "best" solo se rellena si la coincidencia es clara:
-    // un único resultado cuyo título contiene todas las palabras y, si se pidió temporada, la temporada coincide.
-    private fun findMalMatch(rawQuery: String): MalMatch {
-        val cleaned = cleanGroupQuery(rawQuery).ifEmpty { rawQuery.trim() }
-        val (withoutSeason, season) = extractSeason(cleaned)
-        val base = withoutSeason.ifBlank { cleaned }
-        // MAL titula las temporadas como "2nd Season", no como "S2": se traduce solo para esta búsqueda.
-        var results = if (season != null && season > 1) searchMal("$base ${ordinal(season)} Season") else emptyList()
-        if (results.isEmpty()) results = searchMal(base)
-
-        val baseTokens = malTokens(base)
-        val matching = results.filter { mal -> mal.allTitles.any { title -> malTokens(title).toSet().containsAll(baseTokens) } }
-        val best = if (season != null) {
-            matching.filter { malSeasonOf(it) == season }.singleOrNull()
-        } else {
-            matching.filter { mal -> mal.allTitles.any { malTokens(it) == baseTokens } }.singleOrNull()
-                ?: matching.singleOrNull()
-        }
-        return MalMatch(best, matching.ifEmpty { results }.take(MAL_SEARCH_LIMIT))
-    }
-
-    private fun fetchMalDetails(id: Int): String? {
-        val headers = malHeaders() ?: return null
-        return try {
-            client.newCall(GET("$MAL_API/anime/$id?fields=$MAL_DETAIL_FIELDS", headers)).execute().use { response ->
-                if (response.isSuccessful) response.body.string() else null
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    // Detalles de un anime de MAL con caché: los finalizados no se vuelven a pedir y el resto se
-    // renueva cada 24 h. Si no hay red o MAL falla, se usa el último dato guardado.
-    private fun malDetails(id: Int): MalAnime? {
-        val raw = readCache(id.toString(), "mal")
-        val savedAt = raw?.substringBefore(CACHE_SEPARATOR)?.toLongOrNull()
-        val cachedAnime = if (raw != null && savedAt != null) {
-            runCatching { parseMalAnime(JSONObject(raw.substringAfter(CACHE_SEPARATOR))) }.getOrNull()
-        } else {
-            null
-        }
-        val isFresh = cachedAnime != null && savedAt != null &&
-            (cachedAnime.status == "finished_airing" || System.currentTimeMillis() - savedAt < MAL_TTL_MS)
-        if (isFresh) return cachedAnime
-
-        val json = fetchMalDetails(id)
-        val fresh = json?.let { runCatching { parseMalAnime(JSONObject(it)) }.getOrNull() }
-        if (fresh != null) {
-            writeCache(id.toString(), "mal", "${System.currentTimeMillis()}$CACHE_SEPARATOR$json")
-            return fresh
-        }
-        return cachedAnime
-    }
+    // Empareja el texto de la búsqueda con MAL, quitando antes etiquetas, grupos y calidades como en group.
+    private fun findMalMatch(rawQuery: String): MalMatch = malClient.findMatch(cleanGroupQuery(rawQuery).ifEmpty { rawQuery.trim() })
 
     // Entrada sintética (group). Con "mal" lleva el ID en la URL (&mal=ID), y desde ahí el estado,
     // la portada y el título salen de MyAnimeList.
     private fun buildGroupAnime(groupRequest: GroupRequest, mal: MalAnime?, title: String, note: String? = null): SAnime {
-        val realQuery = groupRequest.query
+        val options = groupRequest.options
+        val realQuery = options.query
         val encodedQuery = URLEncoder.encode(realQuery, "UTF-8")
         // gmode solo viaja en la URL cuando no es "agrupar todo": así las URLs de los
         // sintéticos ya guardados (sin gmode) siguen idénticas y se comportan igual.
         val modeParam = if (groupRequest.mode != GROUP_MODE_ALL) "&gmode=${groupRequest.mode}" else ""
         // gstatus sigue la misma lógica: solo viaja en la URL cuando no es "desconocido".
-        val statusParam = if (groupRequest.status != SAnime.UNKNOWN) "&gstatus=${groupRequest.status}" else ""
-        val malParam = if (mal != null) "&mal=${mal.id}" else ""
-        val malStatus = mal?.let { malStatusToSAnime(it.status) } ?: SAnime.UNKNOWN
-        val effectiveStatus = if (malStatus != SAnime.UNKNOWN) malStatus else groupRequest.status
+        val statusParam = statusUrlParam(options.status)
+        val malParam = malUrlParam(mal)
+        val effectiveStatus = resolveStatus(mal, options.status)
         val extraLabels = groupExtraLabels(groupRequest.mode, effectiveStatus)
         return SAnime.create().apply {
             this.title = title
-            url = "/?f=0&c=$groupCategoryParam&s=id&o=desc&q=$encodedQuery&p=1&grouped=1$modeParam$statusParam$malParam"
+            url = "/?f=0&c=$defaultCategoryParam&s=id&o=desc&q=$encodedQuery&p=1&grouped=1$modeParam$statusParam$malParam"
             thumbnail_url = mal?.picture ?: NyaaCovers.groupUrl(groupRequest.mode)
             status = effectiveStatus
             description = buildString {
@@ -473,12 +223,13 @@ abstract class NyaaTorrent :
     }
 
     private suspend fun searchGrouped(groupRequest: GroupRequest): AnimesPage {
-        val realQuery = groupRequest.query
+        val options = groupRequest.options
+        val realQuery = options.query
 
         // ::mal=ID → anime exacto de MAL.
-        val malId = groupRequest.malId
+        val malId = options.malId
         if (malId != null) {
-            val mal = withContext(Dispatchers.IO) { malDetails(malId) }
+            val mal = withContext(Dispatchers.IO) { malClient.details(malId) }
                 ?: throw Exception("No se pudo leer el anime $malId de MyAnimeList. Revisa el ID y tu Client ID en Ajustes.")
             return AnimesPage(listOf(buildGroupAnime(groupRequest, mal, mal.title)), false)
         }
@@ -487,14 +238,14 @@ abstract class NyaaTorrent :
         // Si MAL se pidió solo desde el panel (modo silencioso) y no hay Client ID o MAL falla,
         // se agrupa como siempre, sin MAL.
         var note: String? = null
-        val useMal = groupRequest.malRequested && !(groupRequest.malQuiet && malHeaders() == null)
+        val useMal = options.malRequested && !(options.malQuiet && !malClient.isConfigured)
         if (useMal) {
             val match = try {
                 withContext(Dispatchers.IO) { findMalMatch(realQuery) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (!groupRequest.malQuiet) throw e
+                if (!options.malQuiet) throw e
                 note = "No se pudo consultar MyAnimeList: ${e.message}"
                 null
             }
@@ -504,12 +255,8 @@ abstract class NyaaTorrent :
                     return AnimesPage(listOf(buildGroupAnime(groupRequest, best, best.title)), false)
                 }
                 if (match.candidates.isNotEmpty()) {
-                    val repeated = match.candidates.groupingBy { it.title }.eachCount()
-                    val animes = match.candidates.map { mal ->
-                        // El año solo se añade si dos candidatos se llaman igual.
-                        val title = if ((repeated[mal.title] ?: 0) > 1) "${mal.title} (${mal.year ?: "?"})" else mal.title
-                        buildGroupAnime(groupRequest, mal, title)
-                    }
+                    val repeated = repeatedTitles(match.candidates)
+                    val animes = match.candidates.map { mal -> buildGroupAnime(groupRequest, mal, matchTitle(mal, repeated)) }
                     return AnimesPage(animes, false)
                 }
                 note = "No se encontró una coincidencia en MyAnimeList."
@@ -517,21 +264,8 @@ abstract class NyaaTorrent :
         }
 
         val encodedQuery = URLEncoder.encode(realQuery, "UTF-8")
-        val seriesTitle = groupTitle(realQuery, encodedQuery, groupCategoryParam)
+        val seriesTitle = groupTitle(realQuery, encodedQuery, defaultCategoryParam)
         return AnimesPage(listOf(buildGroupAnime(groupRequest, null, seriesTitle, note)), false)
-    }
-
-    // ============================ Búsqueda por ID ============================
-    // ID suelto: solo dígitos, 6 o más (para no chocar con títulos numéricos como "86" o "100").
-    private val bareIdRegex = Regex("""^\d{6,}$""")
-
-    // Enlace compartido de Nyaa: https://nyaa.si/view/2170358
-    private val viewUrlRegex = Regex("""^https?://[^/\s]+/+view/(\d+)""")
-
-    private fun extractTorrentId(query: String): String? {
-        val text = query.trim()
-        if (bareIdRegex.matches(text)) return text
-        return viewUrlRegex.find(text)?.groupValues?.get(1)
     }
 
     // ================== Group: versiones de un capítulo (01 / 01v2) ==================
@@ -542,19 +276,11 @@ abstract class NyaaTorrent :
     // Dos torrents son "el mismo capítulo" si tienen el mismo número de episodio y el resto del
     // título es idéntico (sin el CRC). Si cambia cualquier otra cosa (resolución, audio, grupo) se
     // conservan ambos. Los torrents sin número de episodio claro (batches) nunca se descartan.
-    private data class GroupRequest(
-        val query: String,
-        val mode: Int,
-        val status: Int,
-        val malRequested: Boolean = false,
-        val malId: Int? = null,
-        val malQuiet: Boolean = false,
-    )
+    private data class GroupRequest(val options: SyntheticOptions, val mode: Int)
 
     private data class ReleaseInfo(val episode: Float, val version: Int, val key: String)
 
     private val crcRegex = Regex("""\[[0-9A-Fa-f]{8}]""")
-    private val whitespaceRegex = Regex("""\s+""")
     private val releasePatterns = listOf(
         // "Título - 01v2 [1080p ...]" / "Título - 12.5 (1080p)"
         Regex("""\s-\s(\d{1,4}(?:\.\d)?)(?:[vV](\d+))?(?=\s|\[|\(|$)"""),
@@ -562,84 +288,8 @@ abstract class NyaaTorrent :
         Regex("""\b[Ss]\d{1,2}[Ee](\d{1,4})(?:[vV](\d+))?(?![A-Za-z0-9])"""),
     )
 
-    // Sufijo de estado de emisión al final de la búsqueda: "::e" (en emisión), "::c" (completado),
-    // "::d" (desconocido). También se aceptan las letras en inglés: "::o" (ongoing), "::u" (unknown).
-    // Solo se reconoce al final del texto, así un "::" dentro de un título no se toca.
-    private val statusSuffixRegex = Regex("""(?i)\s*::\s*([eocdu])\s*$""")
-
-    private data class StatusSuffix(val query: String, val status: Int?)
-
-    private fun splitStatusSuffix(query: String): StatusSuffix {
-        val match = statusSuffixRegex.find(query) ?: return StatusSuffix(query, null)
-        val status = when (match.groupValues[1].lowercase()) {
-            "e", "o" -> SAnime.ONGOING
-            "c" -> SAnime.COMPLETED
-            else -> SAnime.UNKNOWN
-        }
-        return StatusSuffix(query.substring(0, match.range.first).trim(), status)
-    }
-
-    // Sufijo de MyAnimeList al final de la búsqueda: "::mal" (emparejar con MAL; muestra candidatos si
-    // no hay una coincidencia clara) o "::mal=ID" (forzar un anime concreto de MAL). Se puede combinar
-    // con el sufijo de estado en cualquier orden ("::mal=52991 ::e").
-    private val malSuffixRegex = Regex("""(?i)\s*::\s*mal(?:\s*=\s*(\d+))?\s*$""")
-
-    // Nombre manual al final de la búsqueda: "::N=Mi título" (también se aceptan "::nombre=" y "::name=").
-    // Por ahora solo lo usa dbatch.
-    // El nombre no puede contener "::", así que se puede combinar con los demás sufijos en cualquier orden.
-    private val nameSuffixRegex = Regex("""(?i)\s*::\s*(?:n|nombre|name)\s*=\s*((?:(?!::).)+?)\s*$""")
-
-    private data class QuerySuffixes(
-        val query: String,
-        val status: Int?,
-        val malRequested: Boolean,
-        val malId: Int?,
-        val name: String? = null,
-    )
-
-    private fun splitSuffixes(rawQuery: String): QuerySuffixes {
-        var query = rawQuery.trim()
-        var status: Int? = null
-        var malRequested = false
-        var malId: Int? = null
-        var name: String? = null
-        while (true) {
-            val malMatch = malSuffixRegex.find(query)
-            if (malMatch != null) {
-                malRequested = true
-                malId = malId ?: malMatch.groupValues[1].toIntOrNull()
-                query = query.substring(0, malMatch.range.first).trim()
-                continue
-            }
-            val nameMatch = nameSuffixRegex.find(query)
-            if (nameMatch != null) {
-                name = name ?: nameMatch.groupValues[1].trim()
-                query = query.substring(0, nameMatch.range.first).trim()
-                continue
-            }
-            val statusSplit = splitStatusSuffix(query)
-            if (statusSplit.status != null) {
-                status = status ?: statusSplit.status
-                query = statusSplit.query
-                continue
-            }
-            break
-        }
-        return QuerySuffixes(query, status, malRequested, malId, name)
-    }
-
-    // Opciones comunes de los sintéticos (group y dbatch): sufijos escritos + filtro "Estado de emisión".
-    private data class SyntheticOptions(
-        val query: String,
-        val status: Int,
-        val malRequested: Boolean,
-        val malId: Int?,
-        val malQuiet: Boolean,
-        val name: String?,
-    )
-
     private fun parseSyntheticOptions(rawQuery: String, filters: AnimeFilterList): SyntheticOptions {
-        val panelState = filters.filterIsInstance<GroupStatusFilter>().firstOrNull()?.state
+        val panelState = filters.firstInstanceOrNull<GroupStatusFilter>()?.state
         val panelMal = panelState == PANEL_STATUS_MAL
         val panelStatus = if (panelState == null || panelMal) SAnime.UNKNOWN else panelState - 1
         val suffixes = splitSuffixes(rawQuery)
@@ -656,54 +306,18 @@ abstract class NyaaTorrent :
     // El sufijo "::e/::c/::d" manda sobre el filtro "Estado de emisión"; su opción "Automático (MyAnimeList)"
     // (la de por defecto) equivale a añadir "::mal" a la búsqueda.
     private fun parseGroupRequest(rawQuery: String, filters: AnimeFilterList): GroupRequest? {
-        val panelMode = filters.filterIsInstance<GroupModeFilter>().firstOrNull()?.state?.let { groupModeFromPanel(it) } ?: GROUP_MODE_ALL
+        val panelMode = filters.firstInstanceOrNull<GroupModeFilter>()?.state?.let { groupModeFromPanel(it) } ?: GROUP_MODE_ALL
         val options = parseSyntheticOptions(rawQuery, filters)
         val query = options.query
-        val status = options.status
-        val malRequested = options.malRequested
-        val malQuiet = options.malQuiet
-        val shouldGroup = filters.filterIsInstance<SyntheticTypeFilter>().firstOrNull()?.state == SYNTH_GROUP && query.isNotEmpty()
-        return when {
-            query.startsWith(PREFIX_GROUP_LATEST) ->
-                GroupRequest(query.removePrefix(PREFIX_GROUP_LATEST).trim(), GROUP_MODE_LATEST, status, malRequested, options.malId, malQuiet)
-            query.startsWith(PREFIX_GROUP_ORIGINAL) ->
-                GroupRequest(query.removePrefix(PREFIX_GROUP_ORIGINAL).trim(), GROUP_MODE_ORIGINAL, status, malRequested, options.malId, malQuiet)
-            query.startsWith(PREFIX_GROUP) ->
-                GroupRequest(query.removePrefix(PREFIX_GROUP).trim(), panelMode, status, malRequested, options.malId, malQuiet)
-            shouldGroup -> GroupRequest(query, panelMode, status, malRequested, options.malId, malQuiet)
-            else -> null
+        val shouldGroup = filters.firstInstanceOrNull<SyntheticTypeFilter>()?.state == SYNTH_GROUP && query.isNotEmpty()
+        val (mode, groupQuery) = when {
+            query.startsWith(PREFIX_GROUP_LATEST) -> GROUP_MODE_LATEST to query.removePrefix(PREFIX_GROUP_LATEST).trim()
+            query.startsWith(PREFIX_GROUP_ORIGINAL) -> GROUP_MODE_ORIGINAL to query.removePrefix(PREFIX_GROUP_ORIGINAL).trim()
+            query.startsWith(PREFIX_GROUP) -> panelMode to query.removePrefix(PREFIX_GROUP).trim()
+            shouldGroup -> panelMode to query
+            else -> return null
         }
-    }
-
-    private fun groupModeFromUrl(url: String): Int = url.substringAfter("gmode=", "").substringBefore("&").toIntOrNull()
-        ?.takeIf { it in GROUP_MODE_LATEST..GROUP_MODE_ORIGINAL }
-        ?: GROUP_MODE_ALL
-
-    private fun groupStatusFromUrl(url: String): Int = url.substringAfter("gstatus=", "").substringBefore("&").toIntOrNull()
-        ?.takeIf { it in SAnime.ONGOING..SAnime.COMPLETED }
-        ?: SAnime.UNKNOWN
-
-    private fun groupStatusLabel(status: Int): String? = when (status) {
-        SAnime.ONGOING -> "Estado: en emisión."
-        SAnime.COMPLETED -> "Estado: completado."
-        else -> null
-    }
-
-    private fun groupStatusSuffix(status: Int): String = when (status) {
-        SAnime.ONGOING -> " ::e"
-        SAnime.COMPLETED -> " ::c"
-        else -> ""
-    }
-
-    // Bloque de texto con el modo y el estado, listo para añadir a una descripción.
-    private fun groupExtraLabels(mode: Int, status: Int): String = listOfNotNull(groupModeLabel(mode), groupStatusLabel(status))
-        .joinToString("\n")
-        .let { if (it.isEmpty()) "" else "\n\n$it" }
-
-    private fun groupModeLabel(mode: Int): String? = when (mode) {
-        GROUP_MODE_LATEST -> "Modo: priorizar la versión más alta de cada capítulo (v2 sobre v1)."
-        GROUP_MODE_ORIGINAL -> "Modo: ignorar nuevas versiones de cada capítulo (se queda la original)."
-        else -> null
+        return GroupRequest(options.copy(query = groupQuery), mode)
     }
 
     // Extrae (número de episodio, versión, clave del resto del título) de un título de torrent.
@@ -754,7 +368,7 @@ abstract class NyaaTorrent :
     // - barra igual a la última → manda el campo (se editó desde el panel).
     // Además el campo se rellena con el texto efectivo, para que al reabrir el panel muestre la búsqueda actual.
     private fun resolveSearchQuery(query: String, filters: AnimeFilterList): String {
-        val field = filters.filterIsInstance<GroupQueryFilter>().firstOrNull() ?: return query
+        val field = filters.firstInstanceOrNull<GroupQueryFilter>() ?: return query
         val bar = query.trim()
         val panel = field.state.trim()
         val effective = when {
@@ -765,7 +379,7 @@ abstract class NyaaTorrent :
         }
         lastBarQuery = bar
         field.state = effective
-        return when (filters.filterIsInstance<SyntheticTypeFilter>().firstOrNull()?.state) {
+        return when (filters.firstInstanceOrNull<SyntheticTypeFilter>()?.state) {
             SYNTH_DBATCH -> toDbatchQuery(effective)
             SYNTH_SINGLE -> toCustomTorrentQuery(effective)
             else -> effective
@@ -856,17 +470,12 @@ abstract class NyaaTorrent :
     }
 
     private fun parseRangeSpec(rangeSpec: String, videoFiles: List<VideoFile>): List<VideoFile> {
-        return try {
-            val segments = rangeSpec.split("--")
-            val rangePart = segments.first()
-            val excluded = segments.drop(1).mapNotNull { it.toIntOrNull() }.toSet()
-            val rangeBounds = rangePart.split("-")
-            val from = rangeBounds.getOrNull(0)?.toIntOrNull() ?: return emptyList()
-            val to = rangeBounds.getOrNull(1)?.toIntOrNull() ?: return emptyList()
-            videoFiles.filter { it.index in from..to && it.index !in excluded }
-        } catch (e: Exception) {
-            emptyList()
-        }
+        val segments = rangeSpec.split("--")
+        val excluded = segments.drop(1).mapNotNull { it.toIntOrNull() }.toSet()
+        val rangeBounds = segments.first().split("-")
+        val from = rangeBounds.getOrNull(0)?.toIntOrNull() ?: return emptyList()
+        val to = rangeBounds.getOrNull(1)?.toIntOrNull() ?: return emptyList()
+        return videoFiles.filter { it.index in from..to && it.index !in excluded }
     }
 
     // La página de un torrent tiene varios h3.panel-title ("File list", "Comments - N"...): el título del
@@ -905,15 +514,12 @@ abstract class NyaaTorrent :
         options: SyntheticOptions?,
     ): SAnime {
         val manualStatus = options?.status ?: SAnime.UNKNOWN
-        val statusParam = if (manualStatus != SAnime.UNKNOWN) "&gstatus=$manualStatus" else ""
-        val malParam = if (mal != null) "&mal=${mal.id}" else ""
-        val nameParam = options?.name?.let { "&name=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
-        val malStatus = mal?.let { malStatusToSAnime(it.status) } ?: SAnime.UNKNOWN
+        val params = syntheticUrlParams(mal, manualStatus, options?.name)
         return SAnime.create().apply {
             this.title = title
-            url = "/view/$torrentId?dbatch=$indices&range=$rangeSpec$malParam$statusParam$nameParam"
+            url = "/view/$torrentId?dbatch=$indices&range=$rangeSpec$params"
             thumbnail_url = mal?.picture ?: NyaaCovers.batchUrl()
-            status = if (malStatus != SAnime.UNKNOWN) malStatus else manualStatus
+            status = resolveStatus(mal, manualStatus)
             description = "Parte de: $torrentTitle\nRango: $rangeSpec"
         }
     }
@@ -922,11 +528,11 @@ abstract class NyaaTorrent :
     // panel) empareja por texto y, si no hay coincidencia clara, devuelve varios candidatos. Sin MAL → [null].
     private suspend fun resolveMalMatches(searchText: String, options: SyntheticOptions?): List<MalAnime?> {
         var matches: List<MalAnime?> = listOf(null)
-        if (options != null && options.malRequested && !(options.malQuiet && malHeaders() == null)) {
+        if (options != null && options.malRequested && !(options.malQuiet && !malClient.isConfigured)) {
             try {
                 val malId = options.malId
                 if (malId != null) {
-                    val mal = withContext(Dispatchers.IO) { malDetails(malId) }
+                    val mal = withContext(Dispatchers.IO) { malClient.details(malId) }
                         ?: throw Exception("No se pudo leer el anime $malId de MyAnimeList. Revisa el ID y tu Client ID en Ajustes.")
                     matches = listOf(mal)
                 } else {
@@ -955,68 +561,40 @@ abstract class NyaaTorrent :
         val customName = options.name
         val matches = resolveMalMatches(customName ?: cleanTitle, options)
         val base = parseDetails(document)
-        val repeated = matches.filterNotNull().groupingBy { it.title }.eachCount()
-        val animes = matches.map { mal ->
-            val title = when {
-                customName != null -> customName
-                mal == null -> cleanTitle
-                (repeated[mal.title] ?: 0) > 1 -> "${mal.title} (${mal.year ?: "?"})"
-                else -> mal.title
-            }
-            buildCustomTorrentAnime(torrentId, title, mal, options, base)
-        }
+        val titles = syntheticTitles(matches, customName, cleanTitle)
+        val animes = matches.zip(titles) { mal, title -> buildCustomTorrentAnime(torrentId, title, mal, options, base) }
         return AnimesPage(animes, false)
     }
 
     // La url lleva "custom=1" (marca de torrent personalizado), &mal=ID, &gstatus= y &name=, igual que en dbatch.
     private fun buildCustomTorrentAnime(torrentId: String, title: String, mal: MalAnime?, options: SyntheticOptions, base: SAnime): SAnime {
         val manualStatus = options.status
-        val statusParam = if (manualStatus != SAnime.UNKNOWN) "&gstatus=$manualStatus" else ""
-        val malParam = if (mal != null) "&mal=${mal.id}" else ""
-        val nameParam = options.name?.let { "&name=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
-        val malStatus = mal?.let { malStatusToSAnime(it.status) } ?: SAnime.UNKNOWN
+        val params = syntheticUrlParams(mal, manualStatus, options.name)
         return SAnime.create().apply {
             this.title = title
-            url = "/view/$torrentId?custom=1$malParam$statusParam$nameParam"
+            url = "/view/$torrentId?custom=1$params"
             thumbnail_url = mal?.picture ?: base.thumbnail_url
-            status = if (malStatus != SAnime.UNKNOWN) malStatus else manualStatus
+            status = resolveStatus(mal, manualStatus)
             description = base.description
         }
     }
-
-    private fun urlParam(url: String, key: String): String? = url.substringAfter("?", "")
-        .split("&")
-        .firstOrNull { it.startsWith("$key=") }
-        ?.substringAfter("=")
-        ?.takeIf { it.isNotEmpty() }
 
     // Detalles de un torrent personalizado (url con custom=1). Igual que en group y dbatch, MyAnimeList manda
     // sobre el estado manual (::e / ::c), que queda de respaldo.
     private fun applyCustomTorrentDetails(anime: SAnime, location: String, torrentId: String) {
         val malId = malIdFromUrl(location)
-        val mal = malId?.let { malDetails(it) }
+        val mal = malId?.let { malClient.details(it) }
         val manualStatus = groupStatusFromUrl(location)
-        val malStatus = mal?.let { malStatusToSAnime(it.status) } ?: SAnime.UNKNOWN
-        anime.status = if (malStatus != SAnime.UNKNOWN) malStatus else manualStatus
+        anime.status = resolveStatus(mal, manualStatus)
         val customName = urlParam(location, "name")?.let { URLDecoder.decode(it, "UTF-8") }
-        val recipe = buildString {
-            append(torrentId)
-            if (customName != null) append(" ::N=$customName")
-            if (malId != null) append(" ::mal=$malId")
-            append(groupStatusSuffix(manualStatus))
-        }
+        val recipe = syntheticRecipe(torrentId, customName, malId, manualStatus)
         anime.description = if (mal != null) {
-            listOfNotNull("[MyAnimeList](https://myanimelist.net/anime/${mal.id})", cleanMalSynopsis(mal.synopsis), "`$recipe`")
-                .joinToString("\n\n")
+            malDescription(mal, recipe)
         } else {
             listOfNotNull(anime.description, "`$recipe`").joinToString("\n\n")
         }
         // Se conservan las etiquetas del torrent (seeders, leechers, tamaño) y se añaden las de MAL.
-        anime.genre = listOfNotNull(anime.genre, mal?.seasonTag, mal?.genres?.joinToString(", ")?.ifEmpty { null })
-            .joinToString(", ")
-            .ifEmpty { null }
-        mal?.studios?.joinToString(", ")?.ifEmpty { null }?.let { anime.author = it }
-        mal?.picture?.let { anime.thumbnail_url = it }
+        if (mal != null) applyMalMetadata(anime, mal)
     }
 
     // Igual que en group: ::mal=ID fuerza un anime, ::mal (o el Automático del panel) empareja con MAL y, si no
@@ -1031,14 +609,8 @@ abstract class NyaaTorrent :
         val cleanTitle = cleanBatchTitle(torrentTitle)
         val customName = options?.name
         val matches = resolveMalMatches(customName ?: cleanTitle, options)
-        val repeated = matches.filterNotNull().groupingBy { it.title }.eachCount()
-        return matches.map { mal ->
-            val title = when {
-                customName != null -> customName
-                mal == null -> cleanTitle
-                (repeated[mal.title] ?: 0) > 1 -> "${mal.title} (${mal.year ?: "?"})"
-                else -> mal.title
-            }
+        val titles = syntheticTitles(matches, customName, cleanTitle)
+        return matches.zip(titles) { mal, title ->
             buildDbatchRangeAnime(torrentId, indices, rangeSpec, torrentTitle, title, mal, options)
         }
     }
@@ -1049,7 +621,7 @@ abstract class NyaaTorrent :
         rangeSpec: String? = null,
         options: SyntheticOptions? = null,
     ): AnimesPage {
-        val magnet = document.selectFirst("a[href^='magnet:']")?.attr("href").orEmpty()
+        val magnet = magnetOf(document)
         if (magnet.isEmpty()) return AnimesPage(emptyList(), false)
 
         val videoFiles = extractVideoFiles(document)
@@ -1069,7 +641,7 @@ abstract class NyaaTorrent :
 
         val animes = if (groups.size == 1) {
             videoFiles.map { file ->
-                val fileName = file.element.ownText().trim().substringBeforeLast(".")
+                val fileName = file.fileName.substringBeforeLast(".")
                 SAnime.create().apply {
                     title = "[${file.index}] $fileName"
                     url = "/view/$torrentId?dbatch=${file.index}"
@@ -1112,7 +684,7 @@ abstract class NyaaTorrent :
         var sortParam = "id"
         var sortDirection = "desc"
         var filterParam = "0"
-        var categoryParam = if (!isSukebei) "1_0" else "1_1"
+        var categoryParam = defaultCategoryParam
         filters.forEach { filter ->
             when (filter) {
                 is SortList -> {
@@ -1150,149 +722,125 @@ abstract class NyaaTorrent :
     }
 
     private fun applyDetails(anime: SAnime, document: Document): SAnime {
-        val details = parseDetails(document)
+        val parsed = parseDetailsResult(document)
+        val details = parsed.anime
         details.thumbnail_url?.let { anime.thumbnail_url = it }
         details.genre?.let { anime.genre = it }
         details.description?.let { anime.description = it }
         details.author?.let { anime.author = it }
         anime.status = details.status
         // Sintéticos con MAL: el título pasa a ser el de MAL (la app puede ignorarlo si ya hay uno guardado).
+        parsed.malTitle?.let { anime.title = it }
+        return anime
+    }
+
+    private val imageUrlRegex = Regex(
+        """\b(http|https)?:\S+(?:jpg|png|gif|bmp|webp|tiff|jpeg)(?!\.html)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun statsGenre(seeders: String, leechers: String, size: String): String = "↑ Seeders: $seeders, ↓ Leechers: $leechers, Tamaño: $size"
+
+    // Detalles leídos de la página y, en un group con MyAnimeList, el título de MAL (así no se pide dos veces).
+    private class ParsedDetails(val anime: SAnime, val malTitle: String? = null)
+
+    private fun parseDetails(document: Document): SAnime = parseDetailsResult(document).anime
+
+    private fun parseDetailsResult(document: Document): ParsedDetails {
         val location = document.location()
-        if (location.contains("grouped=1")) {
-            malIdFromUrl(location)?.let { id -> malDetails(id)?.let { anime.title = it.title } }
+        return if (location.contains("grouped=1")) {
+            parseGroupedDetails(document, location)
+        } else {
+            ParsedDetails(parseTorrentDetails(document, location))
+        }
+    }
+
+    // Sintético group: estadísticas sumadas de todos los torrents y, si hay MAL, sus datos.
+    private fun parseGroupedDetails(document: Document, location: String): ParsedDetails {
+        val anime = SAnime.create()
+        val groupMode = groupModeFromUrl(location)
+        val rows = applyVersionMode(document.select(animeSelector), groupMode) {
+            it.select(animeTitleLinkSelector).attr("title")
+        }
+        val totalSeeders = rows.sumOf {
+            it.select("td:nth-child(6)").text().trim().toIntOrNull() ?: 0
+        }
+        val totalLeechers = rows.sumOf {
+            it.select("td:nth-child(7)").text().trim().toIntOrNull() ?: 0
+        }
+        val totalSize = sumSizeTexts(
+            rows.mapNotNull { it.select("td:nth-child(4)").text().trim().takeIf { s -> s.isNotEmpty() } },
+        )
+        anime.genre = statsGenre(totalSeeders.toString(), totalLeechers.toString(), totalSize)
+        anime.thumbnail_url = NyaaCovers.groupUrl(groupMode)
+
+        // Extraer query de la URL para mostrarlo en la descripción
+        val query = location.substringAfter("&q=").substringBefore("&")
+            .replace("+", " ").let { URLDecoder.decode(it, "UTF-8") }
+        val modePrefix = when (groupMode) {
+            GROUP_MODE_LATEST -> PREFIX_GROUP_LATEST
+            GROUP_MODE_ORIGINAL -> PREFIX_GROUP_ORIGINAL
+            else -> PREFIX_GROUP
+        }
+        val groupStatus = groupStatusFromUrl(location)
+        val malId = malIdFromUrl(location)
+        val mal = malId?.let { malClient.details(it) }
+        // MyAnimeList manda sobre el estado guardado en la URL (::e / ::c), que queda solo de respaldo.
+        val effectiveStatus = resolveStatus(mal, groupStatus)
+        anime.status = effectiveStatus
+        if (mal != null) applyMalMetadata(anime, mal)
+        val recipe = syntheticRecipe("$modePrefix$query", null, malId, groupStatus)
+        anime.description = if (mal != null) {
+            // Con MyAnimeList: enlace a su ficha y sinopsis arriba; la receta con la que se creó el sintético
+            // va al final como código en línea (el prefijo group/group1/group2 ya indica el modo).
+            malDescription(mal, recipe)
+        } else {
+            "$recipe${groupExtraLabels(groupMode, effectiveStatus)}"
+        }
+        return ParsedDetails(anime, mal?.title)
+    }
+
+    // Torrent suelto, dbatch con rango o torrent personalizado: los tres muestran las estadísticas del torrent.
+    private fun parseTorrentDetails(document: Document, location: String): SAnime {
+        val anime = SAnime.create()
+        val torrentId = torrentIdFromUrl(location)
+        anime.genre = statsGenre(seedersOf(document), leechersOf(document), torrentSizeOf(document))
+        if (location.contains("dbatch=")) {
+            applyDbatchDetails(anime, location, torrentId)
+        } else {
+            applySingleTorrentDetails(anime, document, location, torrentId)
         }
         return anime
     }
 
-    private fun parseDetails(document: Document): SAnime {
-        val anime = SAnime.create()
-        val location = document.location()
-        val isGrouped = location.contains("grouped=1")
-        val isDbatch = location.contains("dbatch=")
+    private fun applyDbatchDetails(anime: SAnime, location: String, torrentId: String) {
+        val rangeParam = urlParam(location, "range").orEmpty()
+        val prefix = if (rangeParam.isNotEmpty()) "dbatch:$torrentId::$rangeParam" else "dbatch:$torrentId"
+        val malId = malIdFromUrl(location)
+        val mal = malId?.let { malClient.details(it) }
+        val manualStatus = groupStatusFromUrl(location)
+        // Igual que en group: MyAnimeList manda sobre el estado manual (::e / ::c), que queda de respaldo.
+        anime.status = resolveStatus(mal, manualStatus)
+        val customName = urlParam(location, "name")?.let { URLDecoder.decode(it, "UTF-8") }
+        val recipe = syntheticRecipe(prefix, customName, malId, manualStatus)
+        anime.description = if (mal != null) malDescription(mal, recipe) else recipe
+        anime.thumbnail_url = NyaaCovers.batchUrl()
+        if (mal != null) applyMalMetadata(anime, mal)
+    }
 
-        if (isGrouped) {
-            val groupMode = groupModeFromUrl(location)
-            val rows = applyVersionMode(document.select("table.torrent-list tbody tr"), groupMode) {
-                it.select("td:nth-child(2) a:not(.comments)").attr("title")
-            }
-            val totalSeeders = rows.sumOf {
-                it.select("td:nth-child(6)").text().trim().toIntOrNull() ?: 0
-            }
-            val totalLeechers = rows.sumOf {
-                it.select("td:nth-child(7)").text().trim().toIntOrNull() ?: 0
-            }
-            val totalSize = sumSizeTexts(
-                rows.mapNotNull { it.select("td:nth-child(4)").text().trim().takeIf { s -> s.isNotEmpty() } },
-            )
-            anime.genre = "↑ Seeders: $totalSeeders, ↓ Leechers: $totalLeechers, Tamaño: $totalSize"
-            anime.thumbnail_url = NyaaCovers.groupUrl(groupMode)
-
-            // Extraer query de la URL para mostrarlo en la descripción
-            val query = location.substringAfter("&q=").substringBefore("&")
-                .replace("+", " ").let { URLDecoder.decode(it, "UTF-8") }
-            val modePrefix = when (groupMode) {
-                GROUP_MODE_LATEST -> PREFIX_GROUP_LATEST
-                GROUP_MODE_ORIGINAL -> PREFIX_GROUP_ORIGINAL
-                else -> PREFIX_GROUP
-            }
-            val groupStatus = groupStatusFromUrl(location)
-            val malId = malIdFromUrl(location)
-            val mal = malId?.let { malDetails(it) }
-            val malStatus = mal?.let { malStatusToSAnime(it.status) } ?: SAnime.UNKNOWN
-            // MyAnimeList manda sobre el estado guardado en la URL (::e / ::c), que queda solo de respaldo.
-            val effectiveStatus = if (malStatus != SAnime.UNKNOWN) malStatus else groupStatus
-            anime.status = effectiveStatus
-            if (mal != null) {
-                anime.genre = listOfNotNull(anime.genre, mal.seasonTag, mal.genres.joinToString(", ").ifEmpty { null }).joinToString(", ")
-                anime.author = mal.studios.joinToString(", ").ifEmpty { null }
-                mal.picture?.let { anime.thumbnail_url = it }
-            }
-            val malSuffix = malId?.let { " ::mal=$it" }.orEmpty()
-            val recipe = "$modePrefix$query$malSuffix${groupStatusSuffix(groupStatus)}"
-            anime.description = if (mal != null) {
-                // Con MyAnimeList: enlace a su ficha y sinopsis arriba; la receta con la que se creó el sintético
-                // va al final como código en línea (el prefijo group/group1/group2 ya indica el modo).
-                listOfNotNull("[MyAnimeList](https://myanimelist.net/anime/${mal.id})", cleanMalSynopsis(mal.synopsis), "`$recipe`")
-                    .joinToString("\n\n")
-            } else {
-                "$recipe${groupExtraLabels(groupMode, effectiveStatus)}"
-            }
-        } else {
-            val torrentId = location
-                .substringAfter("/view/")
-                .substringBefore("/")
-                .substringBefore("#")
-                .substringBefore("?")
-
-            val filesize = document.select("div.panel-body > div:nth-child(4) > div:nth-child(2)").text()
-            val seedersText = document.select("div.panel-body > div:nth-child(2) > div:nth-child(4)").text()
-            val leechersText = document.select("div.panel-body > div:nth-child(3) > div:nth-child(4) > span").text()
-            anime.genre = "↑ Seeders: $seedersText, ↓ Leechers: $leechersText, Tamaño: $filesize"
-
-            if (isDbatch) {
-                val queryParams = location.substringAfter("?", "")
-                    .split("&")
-                    .associate { param ->
-                        val key = param.substringBefore("=")
-                        val value = param.substringAfter("=", "")
-                        key to value
-                    }
-                val rangeParam = queryParams["range"] ?: ""
-                val prefix = if (rangeParam.isNotEmpty()) {
-                    "dbatch:$torrentId::$rangeParam"
-                } else {
-                    "dbatch:$torrentId"
-                }
-                val malId = malIdFromUrl(location)
-                val mal = malId?.let { malDetails(it) }
-                val manualStatus = groupStatusFromUrl(location)
-                val malStatus = mal?.let { malStatusToSAnime(it.status) } ?: SAnime.UNKNOWN
-                // Igual que en group: MyAnimeList manda sobre el estado manual (::e / ::c), que queda de respaldo.
-                anime.status = if (malStatus != SAnime.UNKNOWN) malStatus else manualStatus
-                val customName = queryParams["name"]?.takeIf { it.isNotEmpty() }?.let { URLDecoder.decode(it, "UTF-8") }
-                val recipe = buildString {
-                    append(prefix)
-                    if (customName != null) append(" ::N=$customName")
-                    if (malId != null) append(" ::mal=$malId")
-                    append(groupStatusSuffix(manualStatus))
-                }
-                anime.description = if (mal != null) {
-                    listOfNotNull("[MyAnimeList](https://myanimelist.net/anime/${mal.id})", cleanMalSynopsis(mal.synopsis), "`$recipe`")
-                        .joinToString("\n\n")
-                } else {
-                    recipe
-                }
-                anime.genre = listOfNotNull(
-                    anime.genre,
-                    mal?.seasonTag,
-                    mal?.genres?.joinToString(", ")?.ifEmpty { null },
-                ).joinToString(", ")
-                anime.author = mal?.studios?.joinToString(", ")?.ifEmpty { null }
-                anime.thumbnail_url = mal?.picture ?: NyaaCovers.batchUrl()
-            } else {
-                val desc = document.select("#torrent-description").text()
-                anime.description = buildString {
-                    if (torrentId.isNotEmpty()) append("ID: $torrentId\n\n")
-                    append(desc)
-                }
-                anime.author = document.select("a[title=user]").text()
-                val imageRegex = Regex(
-                    """\b(http|https)?:\S+(?:jpg|png|gif|bmp|webp|tiff|jpeg)(?!\.html)\b""",
-                    RegexOption.IGNORE_CASE,
-                )
-                imageRegex.find(desc)?.let { anime.thumbnail_url = it.value }
-                if (location.contains("custom=1")) applyCustomTorrentDetails(anime, location, torrentId)
-            }
+    private fun applySingleTorrentDetails(anime: SAnime, document: Document, location: String, torrentId: String) {
+        val desc = document.select("#torrent-description").text()
+        anime.description = buildString {
+            if (torrentId.isNotEmpty()) append("ID: $torrentId\n\n")
+            append(desc)
         }
-        return anime
+        anime.author = document.select("a[title=user]").text()
+        imageUrlRegex.find(desc)?.let { anime.thumbnail_url = it.value }
+        if (location.contains("custom=1")) applyCustomTorrentDetails(anime, location, torrentId)
     }
 
     // ============================== Episodes ==============================
-    private fun extractSeedersLeechers(document: Document): String {
-        val seeders = document.select("div.panel-body > div:nth-child(2) > div:nth-child(4)").text()
-        val leechers = document.select("div.panel-body > div:nth-child(3) > div:nth-child(4) > span").text()
-        return "↑$seeders ↓$leechers"
-    }
+    private fun extractSeedersLeechers(document: Document): String = "↑${seedersOf(document)} ↓${leechersOf(document)}"
 
     // Convierte tamaños tipo "364.9 MiB" o "1.4 GiB" a MiB, suma, y formatea.
     private fun sumSizeTexts(sizes: List<String>): String {
@@ -1324,21 +872,15 @@ abstract class NyaaTorrent :
     }
 
     private fun episodeListDbatchParse(document: Document, pageUrl: HttpUrl): List<SEpisode> {
-        val magnet = document.selectFirst("a[href^='magnet:']")?.attr("href").orEmpty()
+        val magnet = magnetOf(document)
         if (magnet.isEmpty()) return emptyList()
 
-        val torrentId = pageUrl.toString()
-            .substringAfter("/view/")
-            .substringBefore("/")
-            .substringBefore("#")
-            .substringBefore("?")
+        val torrentId = torrentIdFromUrl(pageUrl.toString())
 
         val rawDbatch = pageUrl.queryParameter("dbatch") ?: return emptyList()
         val allowedIndices = rawDbatch.split(",").mapNotNull { it.trim().toIntOrNull() }.toSet()
 
-        val torrentDate = parseDate(
-            document.select("div.panel-body > div:nth-child(1) > div:nth-child(4)").text(),
-        )
+        val torrentDate = torrentDateOf(document)
         val useFilename = preferences.getBoolean(IS_FILENAME_KEY, IS_FILENAME_DEFAULT)
         val videoFiles = extractVideoFiles(document).filter { it.index in allowedIndices }
 
@@ -1375,8 +917,8 @@ abstract class NyaaTorrent :
             val current = (counter[folderKey] ?: 0) + 1
             counter[folderKey] = current
 
-            val fileName = file.element.ownText().trim()
-            val fileSize = file.element.select("span.file-size").text()
+            val fileName = file.fileName
+            val fileSize = file.fileSize
             val streamIndex = realIndexMap[file.index] ?: file.index
 
             SEpisode.create().apply {
@@ -1407,9 +949,9 @@ abstract class NyaaTorrent :
         var hasNextPage = true
         while (hasNextPage) {
             val searchUrl = "$baseUrl/?f=0&c=$categoryParam&s=id&o=desc&q=$encodedQuery&p=$page"
-            val searchDoc = client.newCall(GET(searchUrl)).execute().useAsJsoup()
+            val searchDoc = client.executeWithRetry(GET(searchUrl, headers), requestGate)?.useAsJsoup() ?: break
             searchDoc.select(animeSelector).forEach { row ->
-                val a = row.selectFirst("td:nth-child(2) a:not(.comments)") ?: return@forEach
+                val a = row.selectFirst(animeTitleLinkSelector) ?: return@forEach
                 val href = a.attr("href")
                 val title = a.attr("title")
                 if (href.isNotEmpty() && !isAnimeFullyIgnored(title)) {
@@ -1421,20 +963,20 @@ abstract class NyaaTorrent :
             }
             hasNextPage = searchDoc.selectFirst(animeNextPageSelector) != null
             page++
-            if (page > 10) break
+            if (page > MAX_GROUP_PAGES) break
         }
 
         val groupMode = groupModeFromUrl(groupedUrl)
         val torrents = applyVersionMode(candidates, groupMode) { it.title }
 
-        val allEpisodes = mutableListOf<SEpisode>()
-        for (torrent in torrents) {
+        // Los torrents sin caché se piden de a varios a la vez; los resultados mantienen el orden de la lista.
+        val allEpisodes = torrents.mapParallel(GROUP_PARALLEL_FETCHES) { torrent ->
             try {
-                allEpisodes.addAll(groupTorrentEpisodes(torrent))
+                groupTorrentEpisodes(torrent)
             } catch (e: Exception) {
-                // página inaccesible, se omite
+                emptyList<SEpisode>() // página inaccesible, se omite
             }
-        }
+        }.flatten()
 
         // En group los torrents sueltos llegan con su número real de episodio (fuera de group llevan
         // 1f para evitar "missing items" al abrirlos individualmente; con todos en 1f la playlist del
@@ -1475,7 +1017,10 @@ abstract class NyaaTorrent :
         val element: Element,
         val parentFolder: String,
         val subFolder: String,
-    )
+    ) {
+        val fileName: String get() = element.ownText().trim()
+        val fileSize: String get() = element.select("span.file-size").text()
+    }
 
     private val folderKeywordRegex = Regex(
         """(season|part|cour|temporada|s)[\s._-]*(\d+)""",
@@ -1484,14 +1029,11 @@ abstract class NyaaTorrent :
 
     private fun extractShortFolderName(rawName: String): String {
         val match = folderKeywordRegex.find(rawName) ?: return ""
-        val keyword = match.groupValues[1].lowercase().let { kw ->
-            when {
-                kw == "s" || kw == "season" -> "Temporada"
-                kw == "part" -> "Parte"
-                kw == "cour" -> "Cour"
-                kw == "temporada" -> "Temporada"
-                else -> kw.replaceFirstChar { it.uppercase() }
-            }
+        // La regex solo captura estas palabras, así que "cour" es el único caso restante.
+        val keyword = when (match.groupValues[1].lowercase()) {
+            "s", "season", "temporada" -> "Temporada"
+            "part" -> "Parte"
+            else -> "Cour"
         }
         val number = match.groupValues[2].trimStart('0').ifEmpty { "1" }
         return "$keyword $number"
@@ -1507,61 +1049,18 @@ abstract class NyaaTorrent :
     // cacheDir: Android puede vaciarlo y, en ese caso, los torrents simplemente se vuelven a pedir.
     private data class GroupTorrent(val title: String, val url: String, val stats: String?)
 
-    private val torrentCacheDir: File by lazy {
-        File(applicationContext.cacheDir, "nyaatorrent_v$CACHE_VERSION").apply { mkdirs() }
-    }
+    // Ajusta solo el ritmo de las peticiones a Nyaa: si responde "demasiadas peticiones", van de una en una.
+    private val requestGate = RequestGate()
 
-    private fun torrentIdFromUrl(url: String): String = url
-        .substringAfter("/view/")
-        .substringBefore("/")
-        .substringBefore("#")
-        .substringBefore("?")
-
-    // Solo IDs numéricos: evita nombres de archivo raros si la URL no tiene el formato esperado.
-    private fun cacheFile(torrentId: String, kind: String): File? = if (torrentId.isNotEmpty() && torrentId.all { it.isDigit() }) {
-        File(torrentCacheDir, "$torrentId.$kind.gz")
-    } else {
-        null
-    }
-
-    private fun readCache(torrentId: String, kind: String): String? = try {
-        cacheFile(torrentId, kind)?.takeIf { it.exists() }?.let { file ->
-            file.setLastModified(System.currentTimeMillis()) // los más usados se conservan (LRU)
-            GZIPInputStream(file.inputStream()).bufferedReader().use { it.readText() }
-        }
-    } catch (e: Exception) {
-        null
-    }
-
-    private fun writeCache(torrentId: String, kind: String, content: String) {
-        try {
-            val file = cacheFile(torrentId, kind) ?: return
-            GZIPOutputStream(file.outputStream()).bufferedWriter().use { it.write(content) }
-            pruneCache()
-        } catch (e: Exception) {
-            // sin caché, el torrent se vuelve a pedir
-        }
-    }
-
-    private fun pruneCache() {
-        val files = torrentCacheDir.listFiles() ?: return
-        if (files.size <= CACHE_MAX_FILES) return
-        files.sortedBy { it.lastModified() }.take(files.size - CACHE_MAX_FILES).forEach { it.delete() }
-    }
-
-    private fun readCachedRealOrder(torrentId: String): List<String>? = readCache(torrentId, "order")
-        ?.split(CACHE_SEPARATOR)
-        ?.takeIf { it.isNotEmpty() && it.first().isNotEmpty() }
-
-    private fun writeCachedRealOrder(torrentId: String, order: List<String>) {
-        if (order.isNotEmpty()) writeCache(torrentId, "order", order.joinToString(CACHE_SEPARATOR))
+    private val torrentCache: TorrentCache by lazy {
+        TorrentCache(File(applicationContext.cacheDir, "nyaatorrent_v$CACHE_VERSION"))
     }
 
     // Episodios de un torrent dentro de group: usa la página guardada si existe y, si no, la pide.
     private fun groupTorrentEpisodes(torrent: GroupTorrent): List<SEpisode> {
         val torrentId = torrentIdFromUrl(torrent.url)
 
-        readCache(torrentId, "html")?.let { cachedHtml ->
+        torrentCache.read(torrentId, "html")?.let { cachedHtml ->
             val cachedEpisodes = episodeListSingleParseDocument(
                 Jsoup.parse(cachedHtml, torrent.url),
                 torrentId,
@@ -1572,7 +1071,7 @@ abstract class NyaaTorrent :
             if (cachedEpisodes.isNotEmpty()) return cachedEpisodes
         }
 
-        val html = client.newCall(GET(torrent.url)).execute().use { it.body.string() }
+        val html = client.executeWithRetry(GET(torrent.url, headers), requestGate)?.use { it.body.string() } ?: return emptyList()
         val episodes = episodeListSingleParseDocument(
             Jsoup.parse(html, torrent.url),
             torrentId,
@@ -1581,7 +1080,7 @@ abstract class NyaaTorrent :
             forGroup = true,
         )
         // Solo se guardan páginas válidas (con episodios): una página de error no debe quedar en caché.
-        if (episodes.isNotEmpty()) writeCache(torrentId, "html", html)
+        if (episodes.isNotEmpty()) torrentCache.write(torrentId, "html", html)
         return episodes
     }
 
@@ -1591,103 +1090,19 @@ abstract class NyaaTorrent :
     // Se descarga el .torrent vía HTTP plano y se decodifica el bencoding
     // manualmente para mapear nombre→índice real sin tocar el servicio torrent.
 
-    private class BencodeDecoder(private val data: ByteArray) {
-        var pos = 0
-
-        fun decode(): Any = when (data[pos].toInt().toChar()) {
-            'i' -> decodeInt()
-            'l' -> decodeList()
-            'd' -> decodeDict()
-            else -> decodeString()
-        }
-
-        private fun decodeInt(): Long {
-            pos++ // skip 'i'
-            val end = indexOf('e'.code.toByte())
-            val value = String(data, pos, end - pos, Charsets.US_ASCII).toLong()
-            pos = end + 1
-            return value
-        }
-
-        private fun decodeString(): ByteArray {
-            val colon = indexOf(':'.code.toByte())
-            val length = String(data, pos, colon - pos, Charsets.US_ASCII).toInt()
-            val start = colon + 1
-            val result = data.copyOfRange(start, start + length)
-            pos = start + length
-            return result
-        }
-
-        private fun decodeList(): List<Any> {
-            pos++ // skip 'l'
-            val result = mutableListOf<Any>()
-            while (data[pos].toInt().toChar() != 'e') {
-                result.add(decode())
-            }
-            pos++ // skip 'e'
-            return result
-        }
-
-        private fun decodeDict(): Map<ByteArray, Any> {
-            pos++ // skip 'd'
-            val result = LinkedHashMap<ByteArray, Any>()
-            while (data[pos].toInt().toChar() != 'e') {
-                val key = decodeString()
-                val value = decode()
-                result[key] = value
-            }
-            pos++ // skip 'e'
-            return result
-        }
-
-        private fun indexOf(target: Byte): Int {
-            var i = pos
-            while (data[i] != target) i++
-            return i
-        }
-    }
-
     // Orden real de archivos del .torrent. Un torrent no cambia nunca, así que el resultado se
     // guarda en caché y el .torrent solo se descarga una vez.
     private fun fetchRealFileOrder(torrentId: String): List<String>? {
-        readCachedRealOrder(torrentId)?.let { return it }
+        torrentCache.readRealOrder(torrentId)?.let { return it }
         val order = downloadRealFileOrder(torrentId) ?: return null
-        writeCachedRealOrder(torrentId, order)
+        torrentCache.writeRealOrder(torrentId, order)
         return order
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun downloadRealFileOrder(torrentId: String): List<String>? {
-        return try {
-            val torrentBytes = client.newCall(GET("$baseUrl/download/$torrentId.torrent"))
-                .execute()
-                .use { response ->
-                    if (!response.isSuccessful) return null
-                    response.body.bytes()
-                }
-
-            val decoded = BencodeDecoder(torrentBytes).decode() as? Map<ByteArray, Any> ?: return null
-            val infoKey = decoded.keys.firstOrNull { it.toString(Charsets.UTF_8) == "info" } ?: return null
-            val info = decoded[infoKey] as? Map<ByteArray, Any> ?: return null
-
-            val filesKey = info.keys.firstOrNull { it.toString(Charsets.UTF_8) == "files" }
-            if (filesKey != null) {
-                val files = info[filesKey] as? List<Any> ?: return null
-                files.mapNotNull { fileEntry ->
-                    val fileDict = fileEntry as? Map<ByteArray, Any> ?: return@mapNotNull null
-                    val pathKey = fileDict.keys.firstOrNull { it.toString(Charsets.UTF_8) == "path" }
-                    val pathList = fileDict[pathKey] as? List<Any> ?: return@mapNotNull null
-                    val pathParts = pathList.mapNotNull { (it as? ByteArray)?.toString(Charsets.UTF_8) }
-                    pathParts.lastOrNull()
-                }
-            } else {
-                val nameKey = info.keys.firstOrNull { it.toString(Charsets.UTF_8) == "name" } ?: return null
-                val name = (info[nameKey] as? ByteArray)?.toString(Charsets.UTF_8) ?: return null
-                listOf(name)
-            }
-        } catch (e: Exception) {
-            null
-        }
+    private fun downloadRealFileOrder(torrentId: String): List<String>? = tryOrNull {
+        val torrentRequest = GET("$baseUrl/download/$torrentId.torrent", headers)
+        val torrentBytes = client.executeWithRetry(torrentRequest, requestGate)?.use { it.body.bytes() }
+        torrentBytes?.let { torrentFileNames(it) }
     }
 
     private fun resolveRealIndices(videoFiles: List<VideoFile>, torrentId: String): Map<Int, Int> {
@@ -1704,7 +1119,7 @@ abstract class NyaaTorrent :
 
         val result = mutableMapOf<Int, Int>()
         for (file in videoFiles) {
-            val fileName = file.element.ownText().trim()
+            val fileName = file.fileName
             val queue = realOrderQueueByName[fileName] ?: continue
             val realIndex = queue.removeFirstOrNull() ?: continue
             result[file.index] = realIndex
@@ -1787,7 +1202,7 @@ abstract class NyaaTorrent :
         unknownFolderMap: Map<String, Int>,
         episodeLabel: String? = null,
     ): String {
-        val fileName = file.element.ownText().trim()
+        val fileName = file.fileName
 
         val parentLabel = if (file.parentFolder.isEmpty()) {
             ""
@@ -1834,12 +1249,10 @@ abstract class NyaaTorrent :
         liveStats: String? = null,
         forGroup: Boolean = false,
     ): List<SEpisode> {
-        val magnet = document.selectFirst("a[href^='magnet:']")?.attr("href").orEmpty()
+        val magnet = magnetOf(document)
         if (magnet.isEmpty()) return emptyList()
 
-        val torrentDate = parseDate(
-            document.select("div.panel-body > div:nth-child(1) > div:nth-child(4)").text(),
-        )
+        val torrentDate = torrentDateOf(document)
         val seedersLeechers = if (includeSeedersLeechers) " ${liveStats ?: extractSeedersLeechers(document)}" else ""
         val useFilename = preferences.getBoolean(IS_FILENAME_KEY, IS_FILENAME_DEFAULT)
         val videoFiles = extractVideoFiles(document)
@@ -1849,11 +1262,11 @@ abstract class NyaaTorrent :
         // Caso especial: un solo archivo sin carpetas
         if (videoFiles.size == 1 && videoFiles[0].parentFolder.isEmpty() && videoFiles[0].subFolder.isEmpty()) {
             val singleFile = videoFiles[0]
-            val fileName = singleFile.element.ownText().trim()
+            val fileName = singleFile.fileName
                 .takeIf { it.isNotEmpty() }
                 ?: torrentPageTitle(document)
-            val fileSize = singleFile.element.select("span.file-size").text()
-                .ifEmpty { document.select("div.panel-body > div:nth-child(4) > div:nth-child(2)").text() }
+            val fileSize = singleFile.fileSize
+                .ifEmpty { torrentSizeOf(document) }
             val display = episodeDisplay(fileName)
             return listOf(
                 SEpisode.create().apply {
@@ -1905,7 +1318,7 @@ abstract class NyaaTorrent :
             val folderKey = file.parentFolder
             val isExtra = file.subFolder.isNotEmpty()
 
-            val fileName = file.element.ownText().trim()
+            val fileName = file.fileName
             val display = if (isExtra) null else episodeDisplay(fileName)
             // Archivos que la librería reconoce como OP, ED, OVA, Movie o Special (número 0): llevan
             // su propia etiqueta y no cuentan como episodio al numerar la carpeta.
@@ -1927,7 +1340,7 @@ abstract class NyaaTorrent :
             // Los episodios se nombran por su posición en la carpeta (Temporada 2: Episodio 1),
             // aunque los archivos traigan numeración absoluta (026, 027...).
             val epName = buildEpisodeName(file, current, isExtra, useFilename, unknownFolderMap, if (hasOwnLabel) display.name else null)
-            val fileSize = file.element.select("span.file-size").text()
+            val fileSize = file.fileSize
             val streamIndex = realIndexMap[file.index] ?: file.index
             val seasonOrder = folderAppearanceOrder[folderKey] ?: 0
 
@@ -1965,178 +1378,18 @@ abstract class NyaaTorrent :
     }
 
     // ========================== Preferences ==============================
-    override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        EditTextPreference(screen.context).apply {
-            key = PREF_DOMAIN_KEY
-            title = "Enlace de dominio personalizado"
-            dialogTitle = "Enlace de dominio personalizado"
-            dialogMessage = "ej. https://nyaa.si/"
-            setOnPreferenceChangeListener { _, newValue ->
-                val trimmedValue = (newValue as String).trim()
-                if (trimmedValue.isBlank()) {
-                    preferences.edit().putString(key, defaultUrl).apply()
-                    Toast.makeText(screen.context, "URL predeterminada restaurada. Reinicia la app para aplicar el nuevo ajuste.", Toast.LENGTH_LONG).show()
-                } else {
-                    preferences.edit().putString(key, trimmedValue).apply()
-                    Toast.makeText(screen.context, "Reinicia la app para aplicar el nuevo ajuste.", Toast.LENGTH_LONG).show()
-                }
-                true
-            }
-        }.also(screen::addPreference)
-
-        ListPreference(screen.context).apply {
-            key = PREF_FILTERS_MODE_KEY
-            title = "Filtros visibles"
-            entries = arrayOf("Todos", "Básicos", "Solo sintéticos")
-            entryValues = arrayOf(FILTERS_MODE_ALL, FILTERS_MODE_BASIC, FILTERS_MODE_GROUP)
-            setDefaultValue(FILTERS_MODE_ALL)
-            summary = "%s. Al cambiarlo, sal de la fuente y vuelve a entrar para ver el panel actualizado."
-            setOnPreferenceChangeListener { _, newValue ->
-                preferences.edit().putString(key, newValue as String).commit()
-            }
-        }.also(screen::addPreference)
-
-        SwitchPreferenceCompat(screen.context).apply {
-            key = IS_FILENAME_KEY
-            title = "Solo mostrar nombre del archivo"
-            setDefaultValue(IS_FILENAME_DEFAULT)
-            setOnPreferenceChangeListener { _, newValue ->
-                preferences.edit().putBoolean(key, newValue as Boolean).commit()
-            }
-            summary = "No mostrará la ruta completa del episodio."
-        }.also(screen::addPreference)
-
-        MultiSelectListPreference(screen.context).apply {
-            key = PREF_IGNORED_RES_KEY
-            title = "Ignorar resoluciones"
-            summary = "Oculta resultados nuevos que coincidan con las resoluciones seleccionadas."
-            entries = RESOLUTION_ENTRIES
-            entryValues = RESOLUTION_VALUES
-            setDefaultValue(emptySet<String>())
-            setOnPreferenceChangeListener { _, newValue ->
-                @Suppress("UNCHECKED_CAST")
-                preferences.edit().putStringSet(key, newValue as Set<String>).commit()
-            }
-        }.also(screen::addPreference)
-
-        EditTextPreference(screen.context).apply {
-            key = PREF_MAL_CLIENT_ID_KEY
-            title = "Client ID de MyAnimeList"
-            dialogTitle = "Client ID de MyAnimeList"
-            summary = "Necesario para usar ::mal. Se crea gratis en myanimelist.net/apiconfig (tipo de app: other)."
-            setOnPreferenceChangeListener { _, newValue ->
-                preferences.edit().putString(key, (newValue as String).trim()).apply()
-                true
-            }
-        }.also(screen::addPreference)
-    }
+    override fun setupPreferenceScreen(screen: PreferenceScreen) = setupPreferences(screen, preferences, defaultUrl)
 
     // ============================== Filters ==============================
-    private data class Sort(val name: String, val id: String)
-    private class SortList(availableSorts: Array<String>) : AnimeFilter.Sort("Ordenar", availableSorts, Selection(0, false))
-    private val availableSorts = arrayOf(
-        Sort("Fecha", "id"),
-        Sort("Seeders", "seeders"),
-        Sort("Leechers", "leechers"),
-        Sort("Descargas", "downloads"),
-    )
-
-    private data class Filter(val name: String, val id: String) {
-        override fun toString() = name
-    }
-    private class FilterList(availableFilters: Array<String>) : AnimeFilter.Select<String>("Filtro", availableFilters)
-    private val availableFilters = arrayOf(
-        Filter("Sin filtro", "0"),
-        Filter("Sin remakes", "1"),
-        Filter("Solo confiables", "2"),
-    )
-
-    private data class Category(val name: String, val id: String) {
-        override fun toString() = name
-    }
-    private class CategoriesList(availableCategories: Array<String>) : AnimeFilter.Select<String>("Categoría", availableCategories)
+    // Los filtros y su panel viven en Filters.kt. Aquí solo se conectan con el sitio y los Ajustes.
 
     // Lazy: depende de `name`, que lo genera el DSL y no existe aún al construir la clase.
-    private val availableCategories by lazy {
-        if (!isSukebei) {
-            listOf(
-                Category("Todas", "1_0"),
-                Category("Video musical de anime", "1_1"),
-                Category("Traducido al inglés", "1_2"),
-                Category("No traducido al inglés", "1_3"),
-                Category("Raw", "1_4"),
-            )
-        } else {
-            listOf(
-                Category("Anime", "1_1"),
-                Category("Real Life", "2_2"),
-            )
-        }
-    }
-
-    // Reemplaza a la casilla "Agrupar resultados": solo se agrupa o se divide un batch cuando se elige a propósito.
-    // El orden de las opciones coincide con SYNTH_NORMAL (0), SYNTH_GROUP (1), SYNTH_DBATCH (2) y SYNTH_SINGLE (3).
-    private class SyntheticTypeFilter :
-        AnimeFilter.Select<String>(
-            "Tipo de sintético",
-            arrayOf("Búsqueda normal", "Agrupar episodios", "Dividir batch (dbatch)", "Personalizar torrent"),
-        )
-
-    // Texto del sintético (ver resolveSearchQuery): con "Agrupar" es la búsqueda; con "dbatch", el ID o enlace
-    // del torrent con el rango opcional ("2170358::1-12--5").
-    private class GroupQueryFilter : AnimeFilter.Text("Búsqueda o ID::rango")
-
-    // El menú empieza por "Priorizar nuevas versiones" (la opción por defecto). Por eso la posición del menú
-    // NO coincide con GROUP_MODE_*: se traduce con groupModeFromPanel.
-    private class GroupModeFilter :
-        AnimeFilter.Select<String>(
-            "Modo de agrupación",
-            arrayOf(
-                "Priorizar nuevas versiones de un episodio",
-                "Agrupar todos los episodios",
-                "Ignorar las nuevas versiones de un episodio",
-            ),
-        )
-
-    private fun groupModeFromPanel(position: Int): Int = when (position) {
-        0 -> GROUP_MODE_LATEST
-        2 -> GROUP_MODE_ORIGINAL
-        else -> GROUP_MODE_ALL
-    }
-
-    // La primera opción (0) no es un estado: equivale a escribir "::mal" y es la opción por defecto.
-    // Las otras tres son estados manuales: índice 1 = UNKNOWN, 2 = ONGOING, 3 = COMPLETED (índice - 1).
-    private class GroupStatusFilter :
-        AnimeFilter.Select<String>(
-            "Estado de emisión",
-            arrayOf("Automático (MyAnimeList)", "Desconocido", "En emisión", "Completado"),
-        )
+    private val availableCategories by lazy { categoryOptions(isSukebei) }
 
     private val filtersMode: String
         get() = preferences.getString(PREF_FILTERS_MODE_KEY, FILTERS_MODE_ALL) ?: FILTERS_MODE_ALL
 
-    // Qué filtros se muestran depende del ajuste "Filtros visibles". El código lee los filtros por tipo y
-    // usa valores por defecto si falta alguno, así que ocultarlos es seguro. Sin los de sintéticos,
-    // "group:" solo usa MyAnimeList si se escribe "::mal".
-    override fun getFilterList(): AnimeFilterList {
-        val basic = listOf<AnimeFilter<*>>(
-            SortList(availableSorts.map { it.name }.toTypedArray()),
-            FilterList(availableFilters.map { it.name }.toTypedArray()),
-            CategoriesList(availableCategories.map { it.name }.toTypedArray()),
-        )
-        val grouping = listOf<AnimeFilter<*>>(
-            SyntheticTypeFilter(),
-            GroupQueryFilter(),
-            GroupStatusFilter(),
-            GroupModeFilter(),
-        )
-        val visible = when (filtersMode) {
-            FILTERS_MODE_BASIC -> basic
-            FILTERS_MODE_GROUP -> grouping
-            else -> basic + grouping
-        }
-        return AnimeFilterList(*visible.toTypedArray())
-    }
+    override fun getFilterList(): AnimeFilterList = buildFilterList(filtersMode, availableCategories)
 
     companion object {
         const val PREFIX_SEARCH = "id:"
@@ -2146,44 +1399,17 @@ abstract class NyaaTorrent :
         const val PREFIX_DBATCH = "dbatch:"
         const val PREFIX_TORRENT = "torrent:"
 
-        private const val GROUP_MODE_ALL = 0
-        private const val PANEL_STATUS_MAL = 0
-        private const val SYNTH_GROUP = 1
-        private const val SYNTH_DBATCH = 2
-        private const val SYNTH_SINGLE = 3
-        private const val GROUP_MODE_LATEST = 1
-        private const val GROUP_MODE_ORIGINAL = 2
+        // Páginas de resultados que se recorren al armar un sintético group.
+        private const val MAX_GROUP_PAGES = 10
+
+        // Torrents de un group que se piden a la vez. Con 1 se vuelve a pedir uno por uno, como antes.
+        private const val GROUP_PARALLEL_FETCHES = 3
 
         // Caché de torrents: subir CACHE_VERSION si cambia el HTML de Nyaa o el parseo lo exige.
         private const val CACHE_VERSION = 1
-        private const val CACHE_MAX_FILES = 400
-        private const val CACHE_SEPARATOR = "\u001F"
 
         // Marca "sin número" (la misma que usa filenameutils para nombres que no se pudieron leer).
         private const val NO_NUMBER = -9999f
-
-        private const val PREF_DOMAIN_KEY = "domain"
-        private const val IS_FILENAME_KEY = "filename"
-        private const val IS_FILENAME_DEFAULT = false
-        private const val PREF_IGNORED_RES_KEY = "ignored_resolutions"
-        private const val PREF_MAL_CLIENT_ID_KEY = "mal_client_id"
-        private const val PREF_FILTERS_MODE_KEY = "filters_mode"
-        private const val FILTERS_MODE_ALL = "all"
-        private const val FILTERS_MODE_BASIC = "basic"
-        private const val FILTERS_MODE_GROUP = "group"
-
-        // MyAnimeList: el Client ID NO va en el código (MAL pide no divulgarlo). Cada quien lo guarda
-        // solo en Ajustes, en "Client ID de MyAnimeList".
-        private const val MAL_API = "https://api.myanimelist.net/v2"
-        private const val MAL_USER_AGENT = "AniyomiNyaaExtension/1.0 (+https://github.com/Proxy-E23/anime-extensions)"
-        private const val MAL_SEARCH_LIMIT = 8
-        private const val MAL_TTL_MS = 24L * 60 * 60 * 1000
-        private const val MAL_SEARCH_FIELDS = "alternative_titles,status,num_episodes,start_date,media_type,main_picture"
-        private const val MAL_DETAIL_FIELDS = "alternative_titles,status,num_episodes,start_date,end_date,start_season,broadcast,media_type,main_picture,synopsis,genres,studios"
-        private const val MAL_MISSING_CLIENT_ID = "Falta el Client ID de MyAnimeList. Agrégalo en Ajustes de la extensión."
-
-        private val RESOLUTION_ENTRIES = arrayOf("4K", "1080p", "720p", "480p")
-        private val RESOLUTION_VALUES = arrayOf("4k", "1080p", "720p", "480p")
 
         private val DATE_FORMATTER by lazy {
             SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ENGLISH)
