@@ -31,6 +31,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.coroutines.cancellation.CancellationException
 
 @Source
@@ -78,7 +79,13 @@ abstract class NyaaTorrent :
     // Datos de la página de un torrent (/view/ID).
     private fun magnetOf(document: Document): String = document.selectFirst("a[href^='magnet:']")?.attr("href").orEmpty()
 
-    private fun torrentDateOf(document: Document): Long = parseDate(document.select("div.panel-body > div:nth-child(1) > div:nth-child(4)").text())
+    // Nyaa publica la fecha en UTC y la guarda también como marca de tiempo exacta en data-timestamp.
+    // Se usa esa marca; si no existe, se lee el texto como UTC (antes se leía con la zona del teléfono).
+    private fun torrentDateOf(document: Document): Long {
+        val element = document.selectFirst("div.panel-body > div:nth-child(1) > div:nth-child(4)") ?: return 0L
+        element.attr("data-timestamp").trim().toLongOrNull()?.let { return it * 1000L }
+        return parseDate(element.text())
+    }
 
     private fun torrentSizeOf(document: Document): String = document.select("div.panel-body > div:nth-child(4) > div:nth-child(2)").text()
 
@@ -1253,7 +1260,9 @@ abstract class NyaaTorrent :
         if (magnet.isEmpty()) return emptyList()
 
         val torrentDate = torrentDateOf(document)
-        val seedersLeechers = if (includeSeedersLeechers) " ${liveStats ?: extractSeedersLeechers(document)}" else ""
+        // Los seeders y leechers cambian casi en cada refresco: si van en el scanlator, la app ve el episodio
+        // como modificado, reinicia "last_update" y el calendario de Actualizaciones siempre marca +7 días.
+        val seedersLeechers = if (SHOW_SEEDERS_LEECHERS && includeSeedersLeechers) " ${liveStats ?: extractSeedersLeechers(document)}" else ""
         val useFilename = preferences.getBoolean(IS_FILENAME_KEY, IS_FILENAME_DEFAULT)
         val videoFiles = extractVideoFiles(document)
 
@@ -1368,8 +1377,12 @@ abstract class NyaaTorrent :
             .map { it.first }
     }
 
-    private fun parseDate(dateStr: String): Long = runCatching { DATE_FORMATTER.parse(dateStr)?.time }
-        .getOrNull() ?: 0L
+    // SimpleDateFormat no es seguro entre hilos y group lee varios torrents a la vez (mapParallel):
+    // con un formateador compartido, a veces la fecha fallaba y el episodio quedaba con fecha 0.
+    // Por eso se crea uno nuevo en cada llamada.
+    private fun parseDate(dateStr: String): Long = runCatching {
+        SimpleDateFormat(DATE_PATTERN, Locale.ENGLISH).apply { timeZone = TimeZone.getTimeZone("UTC") }.parse(dateStr)?.time
+    }.getOrNull() ?: 0L
 
     // ============================== Hosters ===============================
     override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
@@ -1405,14 +1418,15 @@ abstract class NyaaTorrent :
         // Torrents de un group que se piden a la vez. Con 1 se vuelve a pedir uno por uno, como antes.
         private const val GROUP_PARALLEL_FETCHES = 3
 
+        // Si es false, los episodios no llevan seeders/leechers en el scanlator (evita que el calendario se reinicie).
+        private const val SHOW_SEEDERS_LEECHERS = false
+
         // Caché de torrents: subir CACHE_VERSION si cambia el HTML de Nyaa o el parseo lo exige.
         private const val CACHE_VERSION = 1
 
         // Marca "sin número" (la misma que usa filenameutils para nombres que no se pudieron leer).
         private const val NO_NUMBER = -9999f
 
-        private val DATE_FORMATTER by lazy {
-            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ENGLISH)
-        }
+        private const val DATE_PATTERN = "yyyy-MM-dd HH:mm"
     }
 }
