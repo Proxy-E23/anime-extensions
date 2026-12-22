@@ -10,6 +10,25 @@ import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import aniyomi.lib.filenameutils.FilenameUtils
+import aniyomi.lib.malclient.InfoOverride
+import aniyomi.lib.malclient.MAL_INFO_SETTING
+import aniyomi.lib.malclient.MalAnime
+import aniyomi.lib.malclient.MalClient
+import aniyomi.lib.malclient.MalClientIdStore
+import aniyomi.lib.malclient.MalRef
+import aniyomi.lib.malclient.MalResolution
+import aniyomi.lib.malclient.REMOVE_ENTRY_SETTING
+import aniyomi.lib.malclient.addMalClientIdPreference
+import aniyomi.lib.malclient.applyMalMetadata
+import aniyomi.lib.malclient.forEntry
+import aniyomi.lib.malclient.forName
+import aniyomi.lib.malclient.malResolutionDescription
+import aniyomi.lib.malclient.parseEntryId
+import aniyomi.lib.malclient.parseInfoEdits
+import aniyomi.lib.malclient.parseLineSuffixes
+import aniyomi.lib.malclient.resolveStatus
+import aniyomi.lib.malclient.savedEntryHint
+import aniyomi.lib.malclient.savedEntryId
 import aniyomi.lib.megaextractor.MegaApiException
 import aniyomi.lib.megaextractor.MegaExtractor
 import aniyomi.lib.megaextractor.MegaLink
@@ -48,6 +67,12 @@ abstract class Mega :
     private val preferences: SharedPreferences by getPreferencesLazy()
 
     private val extractor by lazy { MegaExtractor(client) }
+
+    // MyAnimeList: el Client ID se comparte con las demás extensiones que usan la lib (ver Ajustes).
+    private val malClient by lazy { MalClient(client, { MalClientIdStore.read(preferences) }) }
+
+    // Lo que MAL ya tiene en caché de esta entrada (sin red); null si no usa MAL o aún no se resolvió.
+    private fun cachedMal(entry: MegaPreferences.Entry): MalAnime? = entry.mal?.let { malClient.peek(it, entry.name) }
 
     private var cachedAnimes: List<SAnime>? = null
 
@@ -177,20 +202,21 @@ abstract class Mega :
 
         entries.forEach { entry ->
             val link = extractor.parseLink(entry.url) ?: return@forEach
+            val mal = cachedMal(entry)
 
             when (link) {
                 is MegaLink.File -> {
-                    results += buildSingleFileAnime(entry.name, entry.url, status = entry.status)
+                    results += buildSingleFileAnime(entry.name, entry.url, status = resolveStatus(mal, entry.status), mal = mal)
                 }
 
                 is MegaLink.Folder -> {
-                    val completed = entry.status == SAnime.COMPLETED
+                    val completed = resolveStatus(mal, entry.status) == SAnime.COMPLETED
                     if (completed && entry.url in verified) {
                         newVerified += entry.url
-                        results += folderAnime(entry)
+                        results += folderAnime(entry, link, mal)
                     } else {
                         val alive = isFolderAlive(link)
-                        results += if (alive) folderAnime(entry) else deletedFolderAnime(entry)
+                        results += if (alive) folderAnime(entry, link, mal) else deletedFolderAnime(entry)
                         // Una carpeta que falló (borrada o error de red) nunca se guarda como verificada.
                         if (completed && alive) newVerified += entry.url
                     }
@@ -212,11 +238,12 @@ abstract class Mega :
         entryUrl: String,
         sizeLabel: String? = null,
         status: Int = SAnime.UNKNOWN,
+        mal: MalAnime? = null,
     ): SAnime = SAnime.create().apply {
-        title = entryName
+        title = mal?.title ?: entryName
         url = MegaLinkData(entryUrl, "single", sizeLabel?.let { MegaLinkDataInfo(entryName, it) }).toJsonString()
-        thumbnail_url = ""
-        description = removeEntryHint(entryName, entryUrl)
+        thumbnail_url = mal?.picture ?: MegaCovers.url(CoverKind.FILE, isTransferUrl(entryUrl))
+        description = removeEntryHint(entryUrl)
         this.status = status
     }
 
@@ -226,18 +253,50 @@ abstract class Mega :
      * [nodeCache] para el resto de la sesión.
      */
     private fun isFolderAlive(link: MegaLink.Folder): Boolean = try {
-        extractor.listFolder(link).also { nodeCache[link.handle] = it }
+        extractor.listFolder(link).also {
+            nodeCache[link.handle] = it
+            rememberFolderShape(link, it)
+        }
         true
     } catch (e: Exception) {
         false
     }
 
-    private fun folderAnime(entry: MegaPreferences.Entry): SAnime = SAnime.create().apply {
-        title = entry.name
+    private fun isTransferUrl(url: String): Boolean = "transfer.it/t/" in url
+
+    // La forma de una carpeta (¿hay videos en 2 o más carpetas?) se recuerda por enlace: se calcula cuando se
+    // cargan sus nodos (catálogo o episodios), así la portada no depende de que estén en memoria.
+    private fun folderKey(link: MegaLink.Folder): String = "${if (link.isTransfer) "t" else "m"}:${link.handle}"
+
+    private fun rememberFolderShape(link: MegaLink.Folder, nodes: List<MegaNode>) {
+        val foldersWithVideos = nodes.filter { !it.isFolder && isVideoName(it.name) }.mapNotNull { it.parentHandle }.toSet()
+        MegaPreferences.setTreeFolder(preferences, folderKey(link), foldersWithVideos.size >= 2)
+    }
+
+    private fun folderCover(link: MegaLink.Folder): String? {
+        val kind = when {
+            link.subFileHandle != null -> CoverKind.FILE
+            MegaPreferences.isTreeFolder(preferences, folderKey(link)) -> CoverKind.TREE
+            else -> CoverKind.FOLDER
+        }
+        return MegaCovers.url(kind, link.isTransfer)
+    }
+
+    private fun diskCover(): String? = MegaCovers.url(CoverKind.DISK, transfer = false)
+
+    // Portada propia de un enlace guardado, para cuando MAL no pone una (o ya se quitó).
+    private fun entryCover(type: String, url: String): String? = if (type == "single") {
+        MegaCovers.url(CoverKind.FILE, isTransferUrl(url))
+    } else {
+        (extractor.parseLink(url) as? MegaLink.Folder)?.let(::folderCover) ?: MegaCovers.url(CoverKind.FOLDER, isTransferUrl(url))
+    }
+
+    private fun folderAnime(entry: MegaPreferences.Entry, link: MegaLink.Folder, mal: MalAnime? = null): SAnime = SAnime.create().apply {
+        title = mal?.title ?: entry.name
         url = MegaLinkData(entry.url, "multi").toJsonString()
-        thumbnail_url = ""
-        description = removeEntryHint(entry.name, entry.url)
-        status = entry.status
+        thumbnail_url = mal?.picture ?: folderCover(link)
+        description = removeEntryHint(entry.url)
+        status = resolveStatus(mal, entry.status)
     }
 
     private fun deletedFolderAnime(entry: MegaPreferences.Entry): SAnime = SAnime.create().apply {
@@ -249,18 +308,16 @@ abstract class Mega :
             MegaLinkDataInfo(entry.name, entry.url),
         ).toJsonString()
         status = SAnime.UNKNOWN
-        description = "Esta carpeta fue eliminada o el link ya no es válido.\n\n" + removeEntryHint(entry.name, entry.url)
+        description = "Esta carpeta fue eliminada o el link ya no es válido.\n\n" + removeEntryHint(entry.url)
     }
 
-    private fun buildFolderAnime(entry: MegaPreferences.Entry, link: MegaLink.Folder): SAnime = if (isFolderAlive(link)) folderAnime(entry) else deletedFolderAnime(entry)
+    private fun buildFolderAnime(entry: MegaPreferences.Entry, link: MegaLink.Folder): SAnime = if (isFolderAlive(link)) folderAnime(entry, link) else deletedFolderAnime(entry)
 
     /**
-     * Texto reutilizado en la descripción de cada entrada para poder
-     * eliminarla desde Ajustes → Eliminar enlace (pegando el nombre o la
-     * URL) sin tener que buscarla a mano en "Enlaces guardados".
+     * Texto reutilizado en la descripción de cada entrada para poder eliminarla desde
+     * Ajustes → Eliminar anime guardado, pegando su ID (calculado a partir de la URL).
      */
-    private fun removeEntryHint(entryName: String, entryUrl: String): String = "Para eliminar este enlace, copia el nombre (\"$entryName\") o la URL de abajo " +
-        "y pégala en Ajustes → Eliminar enlace:\n\n$entryUrl"
+    private fun removeEntryHint(entryUrl: String): String = savedEntryHint(entryUrl)
 
     /**
      * Entradas sintéticas del Cloud Drive de la cuenta logueada -- no vienen
@@ -273,14 +330,16 @@ abstract class Mega :
     private fun loadCloudDriveAnimes(): List<SAnime> {
         val email = extractor.loggedInEmail() ?: return emptyList()
 
+        val overrides = MegaPreferences.getInfoOverrides(preferences)
+
         MegaPreferences.readCloudCache(preferences, email)?.let { cached ->
-            return cached.map { cloudAnime(it, email) }
+            return cached.map { cloudAnime(it, email, overrides) }
         }
 
         val entries = buildCloudDriveEntries()
         // Un Drive vacío no se guarda: podría ser una lectura fallida y así se reintenta.
         if (entries.isNotEmpty()) MegaPreferences.writeCloudCache(preferences, email, entries)
-        return entries.map { cloudAnime(it, email) }
+        return entries.map { cloudAnime(it, email, overrides) }
     }
 
     /**
@@ -324,14 +383,61 @@ abstract class Mega :
         return entries
     }
 
-    private fun cloudAnime(entry: MegaPreferences.CloudEntry, email: String): SAnime = SAnime.create().apply {
-        title = entry.title
+    // La caché del Cloud Drive guarda los títulos con el prefijo "☁️ " (ya no se muestra); el nombre real es la clave de "Editar info de animes".
+    private fun cloudFolderName(title: String): String = title.removePrefix("☁️ ").trim()
+
+    private fun manualStatusOf(override: InfoOverride?): Int = override?.statusCode?.let { MegaPreferences.statusFromCode(it.toString()) } ?: SAnime.UNKNOWN
+
+    private fun cloudDescription(email: String, id: String): String = "Carpeta de tu Cloud Drive de MEGA" + (if (email.isNotBlank()) " (cuenta: $email)" else "") + ".\n\n" +
+        "Para traer datos de MyAnimeList, agrega en Ajustes → $MAL_INFO_SETTING la línea:\n`ID=$id::mal`"
+
+    // Handle de la carpeta de la nube que representa una entrada del catálogo; con él se calcula su ID.
+    private fun cloudHandle(url: String): String? = runCatching { json.decodeFromString<MegaLinkData>(url).folderHandle }.getOrNull()
+
+    // Nombre real de una carpeta de la nube, de la caché del Cloud Drive: el título que se ve puede ser el de MyAnimeList.
+    private fun cloudNameOf(handle: String?, email: String): String? = handle?.let { wanted ->
+        MegaPreferences.readCloudCache(preferences, email)?.firstOrNull { cloudHandle(it.url) == wanted }?.title?.let(::cloudFolderName)
+    }
+
+    // La búsqueda también mira el nombre guardado, el de la carpeta de la nube y el ID, no solo el título.
+    private fun searchNames(): Map<String, String> {
+        val names = mutableMapOf<String, String>()
+        MegaPreferences.getEntries(preferences).forEach { names[it.url] = it.name }
+        extractor.loggedInEmail()?.let { email ->
+            MegaPreferences.readCloudCache(preferences, email)?.forEach { entry ->
+                cloudHandle(entry.url)?.let { names[it] = cloudFolderName(entry.title) }
+            }
+        }
+        return names
+    }
+
+    // Las entradas de la nube (cloud, cloud_folder, cloud_error) se distinguen de los enlaces públicos por su tipo.
+    private fun isCloud(anime: SAnime): Boolean = runCatching { json.decodeFromString<MegaLinkData>(anime.url).type.startsWith("cloud") }.getOrDefault(false)
+
+    private fun matchesQuery(anime: SAnime, query: String, names: Map<String, String>): Boolean {
+        if (anime.title.contains(query, ignoreCase = true)) return true
+        val data = runCatching { json.decodeFromString<MegaLinkData>(anime.url) }.getOrNull() ?: return false
+        val key = data.folderHandle ?: data.url
+        return names[key]?.contains(query, ignoreCase = true) == true || parseEntryId(query) == savedEntryId(key)
+    }
+
+    private fun cloudAnime(entry: MegaPreferences.CloudEntry, email: String, overrides: Map<String, InfoOverride>): SAnime = SAnime.create().apply {
         url = entry.url
-        thumbnail_url = ""
+        val name = cloudFolderName(entry.title)
+        val id = if (entry.isRoot) null else cloudHandle(entry.url)?.let(::savedEntryId)
+        val override = when {
+            entry.isRoot -> null
+            id != null -> overrides.forEntry(name, id)
+            else -> overrides.forName(name)
+        }
+        val mal = override?.mal?.let { malClient.peek(it, name) }
+        title = if (entry.isRoot) entry.title else mal?.title ?: name
+        thumbnail_url = mal?.picture ?: diskCover()
+        status = resolveStatus(mal, manualStatusOf(override))
         description = if (entry.isRoot) {
             "Videos sueltos en la raíz de tu Cloud Drive de MEGA (cuenta: $email), fuera de cualquier carpeta."
         } else {
-            "Carpeta de tu Cloud Drive de MEGA (cuenta: $email)."
+            cloudDescription(email, id.orEmpty())
         }
     }
 
@@ -350,7 +456,9 @@ abstract class Mega :
         val urlFilter = filters.firstInstanceOrNull<UrlFilter>()
         val nameFilter = filters.firstInstanceOrNull<NameFilter>()
         val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
-        val rawUrl = urlFilter?.state?.trim() ?: ""
+        // Al final de la URL se acepta ::mal o ::mal=ID (y, si se quiere, ::e / ::c / ::d).
+        val suffixes = parseLineSuffixes(urlFilter?.state.orEmpty())
+        val rawUrl = suffixes.body
 
         if (rawUrl.isNotBlank()) {
             val link = extractor.parseLink(rawUrl)
@@ -374,8 +482,13 @@ abstract class Mega :
                     }
                 }
 
-            val entry = MegaPreferences.Entry(resolvedName, rawUrl, statusFilter?.state ?: SAnime.UNKNOWN)
-            MegaPreferences.addEntry(preferences, entry.name, entry.url, entry.status)
+            val entryStatus = suffixes.statusCode?.let { MegaPreferences.statusFromCode(it.toString()) }
+                ?: statusFilter?.manualStatus
+                ?: SAnime.UNKNOWN
+            // "Automático" busca en MyAnimeList, salvo que haya un estado escrito a mano o falte el Client ID.
+            val autoMal = MalRef.Auto.takeIf { suffixes.statusCode == null && statusFilter?.isAuto == true && malClient.isConfigured }
+            val entry = MegaPreferences.Entry(resolvedName, rawUrl, entryStatus, suffixes.mal ?: autoMal)
+            MegaPreferences.addEntry(preferences, entry.name, entry.url, entry.status, entry.mal)
             cachedAnimes = null
 
             val anime = withContext(Dispatchers.IO) {
@@ -388,18 +501,27 @@ abstract class Mega :
         }
 
         val all = getPopularAnime(page)
-        val results = if (query.isBlank()) all.animes else all.animes.filter { it.title.contains(query, ignoreCase = true) }
+        // En la lupa, "nube" o "publico" escritos solos eligen qué mostrar y mandan sobre el menú "Mostrar".
+        val keyword = scopeKeyword(query)
+        val scope = keyword ?: filters.firstInstanceOrNull<ShowFilter>()?.scope ?: CatalogScope.ALL
+        val text = if (keyword != null) "" else query
+        val names = if (text.isBlank()) emptyMap() else searchNames()
+        val results = all.animes.filter { anime ->
+            scope.accepts { isCloud(anime) } && (text.isBlank() || matchesQuery(anime, text, names))
+        }
         return AnimesPage(results, false)
     }
 
     override fun getFilterList() = AnimeFilterList(
         InfoFilter("Pega una URL de archivo o carpeta de MEGA para agregarlo"),
+        InfoFilter("Con \"Automático\" se busca en MyAnimeList (necesita el Client ID). Para un anime exacto agrega ::mal=ID al final de la URL"),
         SeparatorFilter(),
         UrlFilter(),
         NameFilter(),
         StatusFilter(),
         SeparatorFilter(),
-        InfoFilter("Deja los campos vacíos para buscar por nombre entre tus enlaces guardados"),
+        InfoFilter("Deja los campos vacíos para buscar por nombre entre tus animes guardados. En la lupa, escribir nube o publico muestra solo lo de tu nube o solo los públicos"),
+        ShowFilter(),
     )
 
     // ── Detalles ──────────────────────────────────────────────────────────────
@@ -418,7 +540,7 @@ abstract class Mega :
         fetchDetails: Boolean,
         fetchEpisodes: Boolean,
     ): SAnimeUpdate = SAnimeUpdate(
-        anime = if (fetchDetails) applyDetails(anime) else anime,
+        anime = if (fetchDetails) withContext(Dispatchers.IO) { applyDetails(anime) } else anime,
         episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
     )
 
@@ -430,21 +552,53 @@ abstract class Mega :
         }
 
         // Se reconstruye siempre (no solo al agregar el enlace) para que la
-        // descripción con las instrucciones de "Eliminar enlace" se muestre
+        // descripción con las instrucciones de "Eliminar anime guardado" se muestre
         // también en entradas que ya estaban guardadas antes de este campo.
         return when (parsed.type) {
             "error404" -> anime.apply {
-                // anime.title trae el prefijo "❌ ... (Carpeta eliminada...)";
-                // el nombre real para pegar en "Eliminar enlace" es el que
-                // se guardó en info.title al crear la entrada.
-                val realName = parsed.info?.title ?: anime.title
                 description = "Esta carpeta fue eliminada o el link ya no es válido.\n\n" +
-                    removeEntryHint(realName, parsed.url)
+                    removeEntryHint(parsed.url)
             }
             "single", "multi" -> anime.apply {
-                description = removeEntryHint(anime.title, parsed.url)
-                // El estado se lee siempre de las entradas guardadas para reflejar cambios hechos en Ajustes.
-                MegaPreferences.findByUrl(preferences, parsed.url)?.let { status = it.status }
+                val entry = MegaPreferences.findByUrl(preferences, parsed.url)
+                val malRef = entry?.mal
+                val cover = entryCover(parsed.type, parsed.url)
+                if (entry != null && malRef != null) {
+                    applyMalDetails(this, entry.name, savedEntryId(entry.url), true, malRef, entry.status, cover)
+                } else {
+                    // Siempre una portada con imagen: si estuviera vacía, la app conservaría la de MAL que ya se quitó.
+                    cover?.let { thumbnail_url = it }
+                    description = removeEntryHint(parsed.url)
+                    // Sin MAL, el título vuelve a ser el nombre guardado.
+                    entry?.let { title = it.name }
+                    // Si antes tenía MAL, se borran el género y el estudio que puso.
+                    genre = null
+                    author = null
+                    // El estado se lee siempre de las entradas guardadas para reflejar cambios hechos en Ajustes.
+                    entry?.let { status = it.status }
+                }
+            }
+            "cloud_folder" -> anime.apply {
+                // Carpeta de la nube: el anime de MAL (y el estado) vienen de "Editar info de animes", por ID o por nombre.
+                val handle = parsed.folderHandle
+                val id = handle?.let(::savedEntryId)
+                val email = extractor.loggedInEmail().orEmpty()
+                // El título que se ve puede ser el de MAL: el nombre real sale de la caché del Cloud Drive.
+                val name = cloudNameOf(handle, email) ?: cloudFolderName(anime.title)
+                val overrides = MegaPreferences.getInfoOverrides(preferences)
+                val override = if (id != null) overrides.forEntry(name, id) else overrides.forName(name)
+                val malRef = override?.mal
+                if (malRef != null && id != null) {
+                    applyMalDetails(this, name, id, false, malRef, manualStatusOf(override), diskCover())
+                } else {
+                    // Sin MAL se devuelven valores explícitos: así lo que MAL puso antes se borra al quitar la línea.
+                    title = name
+                    diskCover()?.let { thumbnail_url = it }
+                    description = cloudDescription(email, id.orEmpty())
+                    genre = null
+                    author = null
+                    status = manualStatusOf(override)
+                }
             }
             "cloud_error" -> anime.apply {
                 description = "No se pudo cargar tu Cloud Drive.\n\n" +
@@ -452,6 +606,32 @@ abstract class Mega :
             }
             else -> anime
         }
+    }
+
+    /**
+     * Entrada con MyAnimeList: descripción, género, estudio, portada y estado vienen de MAL. [id] es la clave con la que se edita la
+     * entrada y [deletable] es false en las carpetas de la nube (no se eliminan desde Ajustes); [titleOf] da el título final; [manualStatus] solo vale si MAL no da uno;
+     * [fallbackCover] es la portada propia para cuando MAL no trae imagen.
+     */
+    private fun applyMalDetails(
+        anime: SAnime,
+        name: String,
+        id: String,
+        deletable: Boolean,
+        ref: MalRef,
+        manualStatus: Int,
+        fallbackCover: String?,
+        titleOf: (String) -> String = { it },
+    ) {
+        val resolution = malClient.resolve(ref, name)
+        anime.description = malResolutionDescription(resolution, ref, name, id, deletable)
+        val mal = (resolution as? MalResolution.Matched)?.mal
+        anime.status = resolveStatus(mal, manualStatus)
+        if (mal != null) applyMalMetadata(anime, mal)
+        // El título de MAL si lo hay; si no, el nombre de la entrada (así, al quitar el MAL, el título se restablece).
+        anime.title = titleOf(mal?.title ?: name)
+        // La portada de MAL si la hay; si no, la propia (nunca vacía, por lo mismo de arriba).
+        (mal?.picture ?: fallbackCover)?.let { anime.thumbnail_url = it }
     }
 
     // ── Episodios ─────────────────────────────────────────────────────────────
@@ -544,6 +724,7 @@ abstract class Mega :
 
         val link = extractor.parseLink(parsed.url) as? MegaLink.Folder ?: return emptyList()
         val nodes = nodeCache[link.handle] ?: extractor.listFolder(link).also { nodeCache[link.handle] = it }
+        rememberFolderShape(link, nodes)
 
         if (nodes.isEmpty()) {
             throw Exception("MEGA no devolvió contenido para esta carpeta (posible link inválido o carpeta vacía)")
@@ -727,14 +908,20 @@ abstract class Mega :
             summary = "Toca para editar tus enlaces guardados"
             dialogTitle = "Enlaces guardados"
             setDialogMessage(
-                "Una entrada por línea.\n\nEjemplo:\nNombre::URL de MEGA o de transfer.it\n\n" +
-                    "Para indicar el estado de emisión, agrega al final ::e (en emisión), " +
-                    "::c (completado) o ::d (desconocido).\n" +
-                    "Ejemplo: Mi anime::https://mega.nz/folder/abc#clave::c\n\n" +
-                    "También funciona con transfer.it: Mi anime::https://transfer.it/t/abc123::c\n\n" +
+                "Una entrada por línea:\nNombre::URL de MEGA o de transfer.it\n\n" +
+                    "Al final de la línea puedes agregar:\n" +
+                    "::mal -- busca el anime en MyAnimeList con el nombre guardado\n" +
+                    "::mal=ID -- anime exacto de MyAnimeList\n" +
+                    "::e, ::c o ::d -- estado: en emisión, completado o desconocido\n" +
+                    "Con ::mal el estado lo decide MyAnimeList (necesitas el Client ID de MyAnimeList, en esta misma pantalla).\n\n" +
+                    "Ejemplos:\n" +
+                    "Mi anime::https://mega.nz/folder/abc#clave::c\n" +
+                    "Mi anime::https://mega.nz/folder/abc#clave::mal=12345\n" +
+                    "Mi anime::https://transfer.it/t/abc123::c\n\n" +
+                    "Para cambiar el anime de MyAnimeList o el estado sin tocar las URLs, usa \"$MAL_INFO_SETTING\".\n\n" +
                     "Las carpetas marcadas como completadas se comprueban una sola vez; si una se elimina " +
                     "o cambia, usa \"Refrescar enlaces guardados\".\n\n" +
-                    "Para eliminar una entrada, borra la línea completa.\n\n" +
+                    "Para eliminar una entrada, borra la línea completa o usa \"$REMOVE_ENTRY_SETTING\".\n\n" +
                     "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
             )
             setDefaultValue("")
@@ -744,18 +931,67 @@ abstract class Mega :
             }
         }.also(screen::addPreference)
 
+        lateinit var infoEditPref: EditTextPreference
+        infoEditPref = EditTextPreference(screen.context).apply {
+            key = MegaPreferences.PREF_INFO_INPUT_KEY
+            title = MAL_INFO_SETTING
+            summary = "Escribe el ID de un anime y ::mal, ::mal=12345 o ::c para elegir su anime de MyAnimeList o su estado"
+            dialogTitle = MAL_INFO_SETTING
+            setDialogMessage(
+                "Una línea por anime, con su ID (aparece al final de su descripción) o con su nombre exacto:\n\n" +
+                    "ID=a3f9c2b1::mal -- busca el anime en MyAnimeList con su nombre\n" +
+                    "ID=a3f9c2b1::mal=12345 -- anime exacto (12345 es el número de su página en MyAnimeList)\n" +
+                    "ID=a3f9c2b1::e o ::c -- estado manual, sin MyAnimeList\n" +
+                    "ID=a3f9c2b1::d -- quita la info y lo deja como nuevo\n\n" +
+                    "Mejor usa el ID: no cambia aunque cambie el título del anime. Si prefieres, puedes escribir el nombre en su lugar (Mi anime::mal).\n\n" +
+                    "Al guardar, los cambios se aplican y se conservan, y esta caja queda vacía para editar otro anime. " +
+                    "Si el ID o el nombre es el de un enlace guardado, se reescribe su línea en Enlaces guardados; " +
+                    "si no, se asume que es una carpeta de la nube.\n\n" +
+                    "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
+            )
+            setDefaultValue("")
+            setOnPreferenceChangeListener { _, newValue ->
+                val input = newValue as String
+                val edits = parseInfoEdits(input)
+                if (edits.isNotEmpty()) {
+                    val result = MegaPreferences.applyInfoEdits(preferences, edits)
+                    cachedAnimes = null
+                    folderListPref.text = result.updatedList
+                    Toast.makeText(
+                        screen.context,
+                        "Info aplicada: ${result.savedLinks} animes guardados, ${result.cloud} carpetas de la nube",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } else if (input.isNotBlank()) {
+                    Toast.makeText(
+                        screen.context,
+                        "No encontré líneas válidas. Usa ID=...::mal, ID=...::mal=12345 o ID=...::c",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+
+                preferences.edit().putString(MegaPreferences.PREF_INFO_INPUT_KEY, "").commit()
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    infoEditPref.text = ""
+                }
+                true
+            }
+        }
+        screen.addPreference(infoEditPref)
+
         lateinit var removeEntryPref: EditTextPreference
         removeEntryPref = EditTextPreference(screen.context).apply {
             key = MegaPreferences.REMOVE_ENTRY_KEY
-            title = "Eliminar enlace"
-            summary = "Pega aquí el nombre o el link de MEGA del enlace que quieres quitar"
-            dialogTitle = "Eliminar enlace"
+            title = REMOVE_ENTRY_SETTING
+            summary = "Pega aquí el ID (ID=...) que aparece en la descripción del anime que quieres quitar"
+            dialogTitle = REMOVE_ENTRY_SETTING
             setDialogMessage(
-                "Pega el nombre o la URL de MEGA de la entrada que quieres quitar (puedes copiarlos desde " +
-                    "la descripción de esa entrada en el catálogo, o -- para una carpeta que funciona -- también " +
-                    "el link que Anikku copia automáticamente al mantener presionado el ícono de WebView).\n\n" +
+                "Pega el ID del anime que quieres quitar: aparece al final de su descripción en el catálogo, " +
+                    "con la forma ID=a3f9c2b1.\n\n" +
+                    "También puedes pegar el nombre guardado o la URL de MEGA (para una carpeta que funciona, el " +
+                    "link que Anikku copia al mantener presionado el ícono de WebView).\n\n" +
                     "Si el nombre pegado coincide con más de una entrada guardada, no se elimina ninguna " +
-                    "(usa la URL en ese caso, para no borrar la equivocada).\n\n" +
+                    "(usa el ID o la URL en ese caso, para no borrar la equivocada).\n\n" +
                     "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
             )
             setDefaultValue("")
@@ -789,6 +1025,8 @@ abstract class Mega :
                 cachedAnimes = null
             },
         )
+
+        screen.addMalClientIdPreference(preferences)
 
         EditTextPreference(screen.context).apply {
             key = MegaPreferences.PREF_MEGA_EMAIL
