@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "Gofile"
-    versionCode = 5
+    versionCode = 6
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
@@ -19,4 +19,5 @@ yuzono {
 dependencies {
     implementation(project(":lib:filenameutils"))
     implementation(project(":lib:gofileextractor"))
+    implementation(project(":lib:malclient"))
 }

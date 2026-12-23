@@ -9,6 +9,22 @@ import aniyomi.lib.filenameutils.FilenameUtils
 import aniyomi.lib.gofileextractor.GofileContent
 import aniyomi.lib.gofileextractor.GofileExtractor
 import aniyomi.lib.gofileextractor.GofileNode
+import aniyomi.lib.malclient.MAL_INFO_SETTING
+import aniyomi.lib.malclient.MalClient
+import aniyomi.lib.malclient.MalClientIdStore
+import aniyomi.lib.malclient.MalRef
+import aniyomi.lib.malclient.MalResolution
+import aniyomi.lib.malclient.REMOVE_ENTRY_SETTING
+import aniyomi.lib.malclient.addMalClientIdPreference
+import aniyomi.lib.malclient.applyMalMetadata
+import aniyomi.lib.malclient.deleteHint
+import aniyomi.lib.malclient.malResolutionDescription
+import aniyomi.lib.malclient.parseEntryId
+import aniyomi.lib.malclient.parseInfoEdits
+import aniyomi.lib.malclient.parseLineSuffixes
+import aniyomi.lib.malclient.resolveMal
+import aniyomi.lib.malclient.resolveStatus
+import aniyomi.lib.malclient.savedEntryId
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -37,6 +53,9 @@ abstract class GofileSrc :
 
     private val extractor by lazy { GofileExtractor(client, headers, baseUrl) }
 
+    // MyAnimeList: el Client ID se comparte con las demás extensiones que usan la lib.
+    private val malClient by lazy { MalClient(client, { MalClientIdStore.read(preferences) }) }
+
     private fun shareUrl(id: String) = "$baseUrl/d/$id"
 
     private companion object {
@@ -61,18 +80,38 @@ abstract class GofileSrc :
 
     // ── Construcción de animes ────────────────────────────────────────────────
 
-    private class Meta(val status: Int, val description: String)
+    private val missingText = "Este enlace fue eliminado, no es público, tiene contraseña o ya no es válido."
 
-    /** Texto en la descripción de cada entrada para poder eliminarla desde Ajustes → Eliminar enlace. */
-    private fun removeEntryHint(entryName: String, entryUrl: String): String = "Para eliminar este enlace, copia el nombre (\"$entryName\") o la URL de abajo " +
-        "y pégala en Ajustes → Eliminar enlace:\n\n$entryUrl"
+    // El ID sale de la URL interna, así que no cambia si cambia el nombre o el título.
+    // En los videos sueltos se deja fuera el nombre del archivo, para que renombrarlo no cambie el ID.
+    private fun animeId(url: String): String = savedEntryId(
+        if (url.startsWith("single::")) url.split("::").take(4).joinToString("::") else url,
+    )
 
-    private fun newAnime(meta: Meta, title: String, url: String): SAnime = SAnime.create().apply {
-        this.title = title
-        this.url = url
-        this.status = meta.status
-        this.initialized = true
-        this.description = meta.description
+    /** Estado manual y referencia de MAL de un anime: lo escrito por su ID manda sobre la línea del enlace. */
+    private fun infoFor(entry: GofilePreferences.Entry?, url: String): Pair<MalRef?, Int> {
+        val override = GofilePreferences.getInfoOverride(preferences, animeId(url))
+        // Un ::mal=ID en la línea solo vale si el enlace es un único anime; ::mal (automático) vale para todos.
+        val lineMal = entry?.mal?.takeIf { it == MalRef.Auto || url.startsWith("share::") }
+        val status = override?.statusCode?.let { GofilePreferences.statusFromCode(it.toString()) }
+            ?: entry?.status
+            ?: SAnime.UNKNOWN
+        return override.resolveMal(lineMal) to status
+    }
+
+    private fun plainDescription(url: String): String = deleteHint(animeId(url)) +
+        if (url.startsWith("share::")) "" else "\n\nAl eliminarlo se quita el enlace completo."
+
+    /** Portada, título y estado salen de la caché de MAL, sin pedir nada a la red. */
+    private fun toSAnime(entry: GofilePreferences.Entry, item: GofilePreferences.CachedAnime): SAnime = SAnime.create().apply {
+        val (ref, manualStatus) = infoFor(entry, item.url)
+        val mal = ref?.let { malClient.peek(it, item.title) }
+        GofilePreferences.rememberAnime(preferences, animeId(item.url), rootIdFromAnimeUrl(item.url), item.title)
+        url = item.url
+        title = mal?.title ?: item.title
+        thumbnail_url = mal?.picture
+        status = resolveStatus(mal, manualStatus)
+        description = plainDescription(item.url)
     }
 
     private fun missingAnime(entry: GofilePreferences.Entry, id: String): SAnime = SAnime.create().apply {
@@ -80,8 +119,8 @@ abstract class GofileSrc :
         thumbnail_url = "https://http.cat/404"
         url = "missing::$id"
         status = SAnime.UNKNOWN
-        description = "Este enlace fue eliminado, no es público, tiene contraseña o ya no es válido.\n\n" +
-            removeEntryHint(entry.name, entry.url)
+        GofilePreferences.rememberAnime(preferences, animeId(url), id, entry.name)
+        description = "$missingText\n\n" + deleteHint(animeId(url))
     }
 
     private fun folderUrl(rootId: String, folderId: String, depth: Int): String = if (depth == 0) "share::$rootId" else "folder::$rootId::$folderId"
@@ -96,65 +135,51 @@ abstract class GofileSrc :
      */
     private fun expandFolder(
         rootId: String,
-        meta: Meta,
         content: GofileContent,
         folderName: String,
         parentTitle: String,
         depth: Int = 0,
-    ): List<SAnime> {
+    ): List<GofilePreferences.CachedAnime> {
         if (depth > MAX_FOLDER_DEPTH) return emptyList()
 
         val subFolders = content.children.filter { it.isFolder }
         val videoFiles = content.children.filter { it.isVideo }
-        val results = mutableListOf<SAnime>()
+        val results = mutableListOf<GofilePreferences.CachedAnime>()
 
         if (subFolders.isEmpty()) {
             if (videoFiles.isNotEmpty()) {
                 val displayTitle = if (parentTitle.isBlank()) folderName else "$parentTitle - $folderName"
-                results += newAnime(meta, displayTitle, folderUrl(rootId, content.root.id, depth))
+                results += GofilePreferences.CachedAnime(displayTitle, folderUrl(rootId, content.root.id, depth))
             }
         } else {
             videoFiles.forEach { file ->
                 val baseName = file.name.substringBeforeLast('.')
                 val displayTitle = if (parentTitle.isBlank()) baseName else "$parentTitle - $baseName"
-                results += newAnime(meta, displayTitle, singleUrl(rootId, content.root.id, file))
+                results += GofilePreferences.CachedAnime(displayTitle, singleUrl(rootId, content.root.id, file))
             }
 
             subFolders.forEach { sub ->
                 val subContent = extractor.fetchContent(sub.id) ?: return@forEach
                 val subTitle = if (parentTitle.isBlank()) folderName else parentTitle
-                results += expandFolder(rootId, meta, subContent, sub.name, subTitle, depth + 1)
+                results += expandFolder(rootId, subContent, sub.name, subTitle, depth + 1)
             }
         }
 
         return results
     }
 
-    /** Convierte una entrada guardada en uno o varios animes. [content] es null si el enlace ya no existe. */
-    private fun buildAnimes(entry: GofilePreferences.Entry, id: String, content: GofileContent?): List<SAnime> {
-        if (content == null) return listOf(missingAnime(entry, id))
-
-        val meta = Meta(entry.status, removeEntryHint(entry.name, entry.url))
-
-        // Enlace a un solo archivo.
-        if (!content.root.isFolder) {
-            return if (content.root.isVideo) {
-                listOf(newAnime(meta, entry.name, "share::$id"))
-            } else {
-                emptyList()
-            }
-        }
-
-        return expandFolder(id, meta, content, folderName = entry.name, parentTitle = "")
+    /** Animes (título propio y URL) que salen de un enlace. */
+    private fun listAnimes(entry: GofilePreferences.Entry, id: String, content: GofileContent): List<GofilePreferences.CachedAnime> = when {
+        content.root.isFolder -> expandFolder(id, content, folderName = entry.name, parentTitle = "")
+        content.root.isVideo -> listOf(GofilePreferences.CachedAnime(entry.name, "share::$id"))
+        else -> emptyList()
     }
 
     // ── Catálogo ──────────────────────────────────────────────────────────────
 
-    private fun SAnime.toCached() = GofilePreferences.CachedAnime(title, url)
-
     /**
-     * Los enlaces marcados como completados se guardan en disco y no se vuelven a
-     * pedir; los demás (en emisión o desconocido) se leen una vez por sesión.
+     * Los enlaces completados (a mano o según MyAnimeList) se guardan en disco y no se
+     * vuelven a pedir; los demás se leen una vez por sesión.
      */
     private fun buildLinkAnimes(entries: List<GofilePreferences.Entry>): List<SAnime> {
         val diskCache = GofilePreferences.readPublicCache(preferences)
@@ -163,24 +188,23 @@ abstract class GofileSrc :
 
         entries.forEach { entry ->
             val link = extractor.parseLink(entry.url) ?: return@forEach
-            val meta = Meta(entry.status, removeEntryHint(entry.name, entry.url))
-            val completed = entry.status == SAnime.COMPLETED
             // El nombre forma parte de la clave porque define los títulos ("Nombre - Subcarpeta").
             val cacheKey = "${link.id}::${entry.name}"
 
-            val cached = if (completed) diskCache[cacheKey] else null
-            if (cached != null) {
-                newDiskCache[cacheKey] = cached
-                cached.forEach { results += newAnime(meta, it.title, it.url) }
-            } else {
+            val cached = diskCache[cacheKey]?.takeIf { list -> list.all { toSAnime(entry, it).status == SAnime.COMPLETED } }
+            val items = cached ?: run {
                 val content = extractor.fetchContent(link.id)
-                val animes = buildAnimes(entry, link.id, content)
-                results += animes
-                // Un enlace caído (content == null) nunca se guarda en disco.
-                if (completed && content != null && animes.isNotEmpty()) {
-                    newDiskCache[cacheKey] = animes.map { it.toCached() }
+                if (content == null) {
+                    // Un enlace caído nunca se guarda en disco.
+                    results += missingAnime(entry, link.id)
+                    return@forEach
                 }
+                listAnimes(entry, link.id, content)
             }
+
+            val animes = items.map { toSAnime(entry, it) }
+            results += animes
+            if (animes.isNotEmpty() && animes.all { it.status == SAnime.COMPLETED }) newDiskCache[cacheKey] = items
         }
 
         // Poda: solo quedan en disco los enlaces que siguen guardados y completados.
@@ -206,7 +230,9 @@ abstract class GofileSrc :
         val urlFilter = filters.firstInstanceOrNull<UrlFilter>()
         val nameFilter = filters.firstInstanceOrNull<NameFilter>()
         val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
-        val rawUrl = urlFilter?.state?.trim() ?: ""
+        // Al final de la URL se acepta ::mal o ::mal=ID (y, si se quiere, ::e / ::c / ::d).
+        val suffixes = parseLineSuffixes(urlFilter?.state.orEmpty())
+        val rawUrl = suffixes.body
 
         if (rawUrl.isNotBlank()) {
             val link = extractor.parseLink(rawUrl)
@@ -224,35 +250,42 @@ abstract class GofileSrc :
                 ?.takeIf { it.isNotBlank() }
                 ?: if (content.root.isFolder) content.root.name else content.root.name.substringBeforeLast('.')
 
-            val entry = GofilePreferences.Entry(
-                name = resolvedName,
-                url = shareUrl(link.id),
-                status = statusFilter?.state ?: SAnime.UNKNOWN,
-            )
+            val manualStatus = suffixes.statusCode?.let { GofilePreferences.statusFromCode(it.toString()) }
+                ?: statusFilter?.manualStatus
+                ?: SAnime.UNKNOWN
+            // "Automático" busca en MyAnimeList, salvo que haya un estado escrito a mano o falte el Client ID.
+            val autoMal = MalRef.Auto.takeIf { suffixes.statusCode == null && statusFilter?.isAuto == true && malClient.isConfigured }
+            val entry = GofilePreferences.Entry(resolvedName, shareUrl(link.id), manualStatus, suffixes.mal ?: autoMal)
 
             // Se arman los animes antes de guardar: si no hay videos, no se guarda nada.
-            val animes = buildAnimes(entry, link.id, content)
-            if (animes.isEmpty()) {
+            val items = listAnimes(entry, link.id, content)
+            if (items.isEmpty()) {
                 throw Exception("No se encontraron videos en ese enlace")
             }
 
-            GofilePreferences.addEntry(preferences, entry.name, entry.url, entry.status)
+            GofilePreferences.addEntry(preferences, entry)
             cachedAnimes = null
 
-            return AnimesPage(animes, false)
+            return AnimesPage(items.map { toSAnime(entry, it) }, false)
         }
 
         val all = getPopularAnime(page)
         val results = if (query.isBlank()) {
             all.animes
         } else {
-            all.animes.filter { it.title.contains(query, ignoreCase = true) }
+            val id = parseEntryId(query)
+            all.animes.filter {
+                it.title.contains(query, ignoreCase = true) ||
+                    GofilePreferences.animeName(preferences, animeId(it.url))?.contains(query, ignoreCase = true) == true ||
+                    id == animeId(it.url)
+            }
         }
         return AnimesPage(results, false)
     }
 
     override fun getFilterList() = AnimeFilterList(
         InfoFilter("Pega una URL de carpeta o archivo compartido de Gofile para agregarlo"),
+        InfoFilter("Con \"Automático\" se busca en MyAnimeList (necesita el Client ID). Para un anime exacto agrega ::mal=ID al final de la URL"),
         SeparatorFilter(),
         UrlFilter(),
         NameFilter(),
@@ -278,22 +311,35 @@ abstract class GofileSrc :
     )
 
     // La descripción y el estado se reconstruyen siempre desde las preferencias,
-    // para reflejar cambios hechos a mano en Ajustes.
-    private fun fetchDetails(anime: SAnime): SAnime {
+    // para reflejar cambios hechos en Ajustes. Aquí es donde se consulta MyAnimeList.
+    private suspend fun fetchDetails(anime: SAnime): SAnime = withContext(Dispatchers.IO) {
         val animeUrl = anime.url
+        val id = animeId(animeUrl)
 
-        return anime.apply {
-            val id = rootIdFromAnimeUrl(animeUrl)
-            val entry = GofilePreferences.findById(preferences, id)
-            val displayName = entry?.name ?: title
-            val entryUrl = entry?.url ?: shareUrl(id)
+        if (isMissing(animeUrl)) {
+            return@withContext anime.apply { description = "$missingText\n\n" + deleteHint(id) }
+        }
 
-            if (isMissing(animeUrl)) {
-                description = "Este enlace fue eliminado, no es público, tiene contraseña o ya no es válido.\n\n" +
-                    removeEntryHint(displayName, entryUrl)
-            } else {
-                description = removeEntryHint(displayName, entryUrl)
-                entry?.let { status = it.status }
+        val entry = GofilePreferences.findById(preferences, rootIdFromAnimeUrl(animeUrl))
+        val name = GofilePreferences.animeName(preferences, id) ?: anime.title
+        val (ref, manualStatus) = infoFor(entry, animeUrl)
+
+        anime.apply {
+            // Se limpia lo que MAL haya puesto antes; si sigue habiendo MAL, se vuelve a aplicar.
+            title = name
+            genre = null
+            author = null
+            status = manualStatus
+            description = plainDescription(animeUrl)
+
+            if (ref != null) {
+                val resolution = malClient.resolve(ref, name)
+                description = malResolutionDescription(resolution, ref, name, id, true)
+                (resolution as? MalResolution.Matched)?.mal?.let { mal ->
+                    applyMalMetadata(this, mal)
+                    title = mal.title
+                    status = resolveStatus(mal, manualStatus)
+                }
             }
         }
     }
@@ -450,9 +496,8 @@ abstract class GofileSrc :
             dialogTitle = "Enlaces guardados"
             setDialogMessage(
                 "Una entrada por línea.\n\nEjemplo:\nNombre::URL de Gofile\n\n" +
-                    "Para indicar el estado de emisión, agrega al final ::e (en emisión), " +
-                    "::c (completado) o ::d (desconocido).\n" +
-                    "Ejemplo: Mi anime::https://gofile.io/d/abc123::e\n\n" +
+                    "Al final puedes agregar ::mal o ::mal=12345 (MyAnimeList) y ::e, ::c o ::d (estado).\n" +
+                    "Ejemplo: Mi anime::https://gofile.io/d/abc123::mal\n\n" +
                     "Para eliminar una entrada, borra la línea completa.\n\n" +
                     "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
             )
@@ -463,18 +508,45 @@ abstract class GofileSrc :
             }
         }.also(screen::addPreference)
 
+        lateinit var infoEditPref: EditTextPreference
+        infoEditPref = EditTextPreference(screen.context).apply {
+            key = GofilePreferences.PREF_INFO_INPUT_KEY
+            title = MAL_INFO_SETTING
+            summary = "Usa el ID del anime para elegir su ficha de MyAnimeList o su estado"
+            dialogTitle = MAL_INFO_SETTING
+            setDialogMessage(
+                "Una línea por anime, con el ID que aparece en su descripción:\n\n" +
+                    "ID=a3f9c2b1::mal -- busca en MyAnimeList con su nombre\n" +
+                    "ID=a3f9c2b1::mal=12345 -- anime exacto\n" +
+                    "ID=a3f9c2b1::e o ::c -- estado manual, sin MyAnimeList\n" +
+                    "ID=a3f9c2b1::d -- quita la info",
+            )
+            setDefaultValue("")
+            setOnPreferenceChangeListener { _, newValue ->
+                val edits = parseInfoEdits(newValue as String).filter { parseEntryId(it.name) != null }
+                val message = if (edits.isEmpty()) {
+                    "No encontré líneas válidas. Usa ID=...::mal, ID=...::mal=12345 o ID=...::c"
+                } else {
+                    GofilePreferences.saveInfoEdits(preferences, edits)
+                    cachedAnimes = null
+                    "Info aplicada: ${edits.size}"
+                }
+                Toast.makeText(screen.context, message, Toast.LENGTH_LONG).show()
+                android.os.Handler(android.os.Looper.getMainLooper()).post { infoEditPref.text = "" }
+                true
+            }
+        }
+        screen.addPreference(infoEditPref)
+
         lateinit var removeEntryPref: EditTextPreference
         removeEntryPref = EditTextPreference(screen.context).apply {
             key = GofilePreferences.REMOVE_ENTRY_KEY
-            title = "Eliminar enlace"
-            summary = "Pega aquí el nombre o el link de Gofile del enlace que quieres quitar"
-            dialogTitle = "Eliminar enlace"
+            title = REMOVE_ENTRY_SETTING
+            summary = "Pega aquí el ID (ID=...) que aparece en la descripción del anime"
+            dialogTitle = REMOVE_ENTRY_SETTING
             setDialogMessage(
-                "Pega el nombre o la URL de Gofile de la entrada que quieres quitar (puedes copiarlos desde " +
-                    "la descripción de esa entrada en el catálogo).\n\n" +
-                    "Si el nombre pegado coincide con más de una entrada guardada, no se elimina ninguna " +
-                    "(usa la URL en ese caso, para no borrar la entrada equivocada).\n\n" +
-                    "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
+                "Pega el ID que aparece en la descripción del anime.\n\n" +
+                    "Si el anime viene de una carpeta con subcarpetas, se elimina el enlace completo.",
             )
             setDefaultValue("")
             setOnPreferenceChangeListener { _, newValue ->
@@ -493,5 +565,7 @@ abstract class GofileSrc :
             }
         }
         screen.addPreference(removeEntryPref)
+
+        screen.addMalClientIdPreference(preferences)
     }
 }

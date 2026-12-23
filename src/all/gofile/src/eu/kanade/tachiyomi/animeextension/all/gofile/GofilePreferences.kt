@@ -2,6 +2,18 @@ package eu.kanade.tachiyomi.animeextension.all.gofile
 
 import android.content.SharedPreferences
 import aniyomi.lib.gofileextractor.GofileLinkParser
+import aniyomi.lib.malclient.InfoEdit
+import aniyomi.lib.malclient.InfoOverride
+import aniyomi.lib.malclient.MalRef
+import aniyomi.lib.malclient.entryIdKey
+import aniyomi.lib.malclient.formatInfoEdits
+import aniyomi.lib.malclient.infoKey
+import aniyomi.lib.malclient.parseEntryId
+import aniyomi.lib.malclient.parseInfoEdits
+import aniyomi.lib.malclient.parseInfoList
+import aniyomi.lib.malclient.parseLineSuffixes
+import aniyomi.lib.malclient.removeInfoEdit
+import aniyomi.lib.malclient.toSuffix
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import org.json.JSONArray
 import org.json.JSONObject
@@ -9,16 +21,37 @@ import org.json.JSONObject
 object GofilePreferences {
 
     /** [status] usa los valores de SAnime (UNKNOWN, ONGOING, COMPLETED). */
-    data class Entry(val name: String, val url: String, val status: Int)
+    data class Entry(val name: String, val url: String, val status: Int, val mal: MalRef? = null)
 
     const val PREF_KEY = "gofile_link_list"
     const val REMOVE_ENTRY_KEY = "gofile_remove_entry"
+    const val PREF_INFO_INPUT_KEY = "gofile_info_input"
+    private const val PREF_INFO_KEY = "gofile_saved_info"
+    private const val ANIME_KEY_PREFIX = "gofile_anime_"
+
+    // Por cada anime visto: "<id raíz del enlace>::<nombre propio>". Sirve para buscar en MAL
+    // con el nombre original y para saber qué enlace quitar a partir del ID.
+    fun rememberAnime(prefs: SharedPreferences, id: String, rootId: String, name: String) {
+        val value = "$rootId::$name"
+        if (prefs.getString(ANIME_KEY_PREFIX + id, null) != value) prefs.edit().putString(ANIME_KEY_PREFIX + id, value).apply()
+    }
+
+    fun animeName(prefs: SharedPreferences, id: String): String? = prefs.getString(ANIME_KEY_PREFIX + id, null)?.substringAfter("::")
+
+    private fun animeRoot(prefs: SharedPreferences, id: String): String? = prefs.getString(ANIME_KEY_PREFIX + id, null)?.substringBefore("::")
+
+    fun getInfoOverride(prefs: SharedPreferences, id: String): InfoOverride? = parseInfoList(prefs.getString(PREF_INFO_KEY, "").orEmpty())[entryIdKey(id)]
+
+    /** Guarda las ediciones por ID; también los ::d, para anular lo que diga la línea del enlace. */
+    fun saveInfoEdits(prefs: SharedPreferences, edits: List<InfoEdit>) {
+        var store = parseInfoEdits(prefs.getString(PREF_INFO_KEY, "").orEmpty())
+        edits.forEach { store = removeInfoEdit(store, infoKey(it.name)) + it }
+        prefs.edit().putString(PREF_INFO_KEY, formatInfoEdits(store)).apply()
+    }
 
     // Cada línea: "Nombre::URL" o "Nombre::URL::e|c|d" (e = en emisión,
     // c = completado, d = desconocido; también se aceptan o = ongoing, u = unknown).
-    private val STATUS_SUFFIX_REGEX = Regex("""(?i)^(.*)::\s*([ecdou])\s*$""")
-
-    private fun statusFromCode(code: String): Int = when (code.lowercase()) {
+    fun statusFromCode(code: String): Int = when (code.lowercase()) {
         "e", "o" -> SAnime.ONGOING
         "c" -> SAnime.COMPLETED
         else -> SAnime.UNKNOWN
@@ -37,17 +70,18 @@ object GofilePreferences {
         val name = line.substring(0, idx).trim()
         val rest = line.substring(idx + 2).trim()
 
-        val match = STATUS_SUFFIX_REGEX.find(rest)
-        val url = (match?.groupValues?.get(1) ?: rest).trim()
-        val status = match?.let { statusFromCode(it.groupValues[2]) } ?: SAnime.UNKNOWN
+        val suffixes = parseLineSuffixes(rest)
+        val url = suffixes.body
+        val status = suffixes.statusCode?.let { statusFromCode(it.toString()) } ?: SAnime.UNKNOWN
 
         if (name.isBlank() || url.isBlank()) return null
-        return Entry(name, url, status)
+        return Entry(name, url, status, suffixes.mal)
     }
 
     private fun formatLine(entry: Entry): String = buildString {
         append(entry.name).append("::").append(entry.url)
         statusToCode(entry.status)?.let { append("::").append(it) }
+        entry.mal?.let { append(it.toSuffix()) }
     }
 
     fun getEntries(prefs: SharedPreferences): List<Entry> {
@@ -58,9 +92,9 @@ object GofilePreferences {
             .mapNotNull(::parseLine)
     }
 
-    fun addEntry(prefs: SharedPreferences, name: String, url: String, status: Int) {
+    fun addEntry(prefs: SharedPreferences, entry: Entry) {
         val current = prefs.getString(PREF_KEY, "") ?: ""
-        val newLine = formatLine(Entry(name, url, status))
+        val newLine = formatLine(entry)
         val updated = if (current.isBlank()) newLine else "$current\n$newLine"
         prefs.edit().putString(PREF_KEY, updated).apply()
     }
@@ -76,7 +110,7 @@ object GofilePreferences {
      */
     fun removeEntryByLine(prefs: SharedPreferences, pasted: String): String {
         val input = pasted.trim()
-        val inputId = GofileLinkParser.parse(input)?.id
+        val inputId = parseEntryId(input)?.let { animeRoot(prefs, it) } ?: GofileLinkParser.parse(input)?.id
         val entries = getEntries(prefs)
 
         val idMatches = if (inputId != null) entries.filter { idOf(it) == inputId } else emptyList()
