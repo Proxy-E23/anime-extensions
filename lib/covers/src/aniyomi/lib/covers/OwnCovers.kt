@@ -18,7 +18,7 @@ import java.io.File
 object OwnCovers {
     // Subir VERSION si cambia el dibujo o la paleta: cambia el nombre del archivo y la app no reutiliza
     // la portada anterior desde su caché de imágenes.
-    private const val VERSION = 1
+    private const val VERSION = 2
     private const val WIDTH = 300
     private const val HEIGHT = 450
 

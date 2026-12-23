@@ -5,14 +5,38 @@ import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.widget.Toast
 import androidx.preference.EditTextPreference
+import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
+import aniyomi.lib.covers.CoverKind
+import aniyomi.lib.covers.CoverPalette
+import aniyomi.lib.covers.OwnCovers
+import aniyomi.lib.filenameutils.FansubUtils
 import aniyomi.lib.filenameutils.FilenameUtils
 import aniyomi.lib.googledriveextractor.GoogleDriveExtractor
 import aniyomi.lib.googledrivescraper.FolderResult
 import aniyomi.lib.googledrivescraper.GoogleDriveScraper
 import aniyomi.lib.googledrivescraper.ScrapedDetails
 import aniyomi.lib.googledrivescraper.ScrapedItem
+import aniyomi.lib.malclient.HiddenIds
+import aniyomi.lib.malclient.MAL_INFO_SETTING
+import aniyomi.lib.malclient.MalClient
+import aniyomi.lib.malclient.MalClientIdStore
+import aniyomi.lib.malclient.MalRef
+import aniyomi.lib.malclient.MalResolution
+import aniyomi.lib.malclient.REMOVE_ENTRY_SETTING
+import aniyomi.lib.malclient.addMalClientIdPreference
+import aniyomi.lib.malclient.applyMalMetadata
+import aniyomi.lib.malclient.deleteHint
+import aniyomi.lib.malclient.entryIdLine
+import aniyomi.lib.malclient.malResolutionDescription
+import aniyomi.lib.malclient.nestedSearchName
+import aniyomi.lib.malclient.parseEntryId
+import aniyomi.lib.malclient.parseInfoEdits
+import aniyomi.lib.malclient.parseLineSuffixes
+import aniyomi.lib.malclient.resolveMal
+import aniyomi.lib.malclient.resolveStatus
+import aniyomi.lib.malclient.savedEntryId
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -46,6 +70,9 @@ abstract class GoogleDrive :
 
     private var cachedAnimes: List<SAnime>? = null
 
+    // MyAnimeList: el Client ID se comparte con las demás extensiones que usan la lib.
+    private val malClient by lazy { MalClient(client, { MalClientIdStore.read(preferences) }) }
+
     // Fila de ajustes con el estado de la sesión de Google, y si la última carga de Mi Drive falló.
     private var sessionPref: SwitchPreferenceCompat? = null
     private var cloudLoadFailed = false
@@ -70,7 +97,7 @@ abstract class GoogleDrive :
                 val name = match.groups["name"]?.value
                     ?.substringAfter("[")?.substringBeforeLast("]")
                     ?: match.groups["id"]!!.value
-                GoogleDrivePreferences.addEntry(preferences, name, url)
+                GoogleDrivePreferences.addEntry(preferences, GoogleDrivePreferences.Entry(name, url))
             }
 
         preferences.edit().remove("domain_list").apply()
@@ -96,7 +123,7 @@ abstract class GoogleDrive :
         thumbnail_url = "https://http.cat/404"
         url = LinkData(entry.url, "error404", LinkDataInfo(entry.name, entry.url)).toJsonString()
         status = SAnime.UNKNOWN
-        description = "Esta carpeta fue eliminada o ya no está disponible.\n\n" + removeEntryHint(entry.name, entry.url)
+        description = "Esta carpeta fue eliminada o ya no está disponible.\n\n" + errorHint(entry)
     }
 
     /** Entrada visible cuando una carpeta no se pudo leer (red, sesión vencida...); no se guarda en ninguna caché. */
@@ -107,10 +134,117 @@ abstract class GoogleDrive :
             status = SAnime.UNKNOWN
             description = (message ?: "Error desconocido") +
                 "\n\nRevisa tu conexión y que la sesión de Google siga iniciada; luego cierra y vuelve a abrir la extensión.\n\n" +
-                removeEntryHint(entry.name, entry.url)
+                errorHint(entry)
         }
         return EntryBuild(listOf(anime), storable = false, failed = true)
     }
+
+    private fun errorHint(entry: GoogleDrivePreferences.Entry): String {
+        val id = savedEntryId(itemKey(entry.url) ?: entry.url)
+        GoogleDrivePreferences.rememberAnime(preferences, id, entry.url, entry.name)
+        return deleteHint(id)
+    }
+
+    // ── MyAnimeList, ID, fansub y portadas ───────────────────────────────────
+
+    private fun linkDataOf(url: String): LinkData? = runCatching { json.decodeFromString<LinkData>(url) }.getOrNull()
+
+    // El ID sale del id de la carpeta o del archivo en Drive: renombrar no lo cambia.
+    private fun animeId(data: LinkData): String = savedEntryId(itemKey(data.url) ?: data.url)
+
+    /** true si el anime representa el enlace completo y no una parte de él. */
+    private fun isWholeLink(entry: GoogleDrivePreferences.Entry, data: LinkData): Boolean = itemKey(data.url) == itemKey(entry.url)
+
+    private fun searchName(entry: GoogleDrivePreferences.Entry?, data: LinkData, name: String): String {
+        val extension = name.substringAfterLast('.', "").lowercase()
+        val base = if (extension in VIDEO_EXTENSIONS) name.substringBeforeLast('.') else name
+        if (entry == null || isWholeLink(entry, data)) return base
+        return nestedSearchName("${entry.name} - $base", entry.name)
+    }
+
+    /** Estado manual y referencia de MAL de un anime: lo escrito por su ID manda sobre la línea del enlace. */
+    private fun infoFor(entry: GoogleDrivePreferences.Entry?, data: LinkData): Pair<MalRef?, Int> {
+        val override = GoogleDrivePreferences.getInfoOverride(preferences, animeId(data))
+        // Un ::mal=ID en la línea solo vale si el enlace es un único anime; ::mal (automático) vale para todos.
+        val lineMal = entry?.mal?.takeIf { it == MalRef.Auto || isWholeLink(entry, data) }
+        val status = override?.statusCode?.let { GoogleDrivePreferences.statusFromCode(it.toString()) }
+            ?: entry?.status
+            ?: SAnime.UNKNOWN
+        return override.resolveMal(lineMal) to status
+    }
+
+    /** Fansub escrito a mano (por ID o en la línea del enlace); null si hay que usar el detectado. */
+    private fun manualFansub(entry: GoogleDrivePreferences.Entry?, data: LinkData): String? = (GoogleDrivePreferences.manualFansub(preferences, animeId(data)) ?: entry?.fansub)
+        ?.ifBlank { null }
+
+    /** Disco para Mi Drive; archivo o carpeta para los enlaces guardados. */
+    private fun ownCover(data: LinkData): String? {
+        val kind = when {
+            data.isCloud() -> CoverKind.DISK
+            data.isSingle() -> CoverKind.FILE
+            else -> CoverKind.FOLDER
+        }
+        return OwnCovers.url(kind, CoverPalette.GDRIVE)
+    }
+
+    private fun hintFor(entry: GoogleDrivePreferences.Entry?, data: LinkData): String {
+        val id = animeId(data)
+        if (data.isCloud()) {
+            val text = when (data.type) {
+                CLOUD_ROOT -> "Videos sueltos en la raíz de tu Google Drive, fuera de cualquier carpeta."
+                CLOUD_SINGLE -> "Archivo de tu cuenta de Google Drive."
+                else -> "Carpeta de tu cuenta de Google Drive."
+            }
+            return entryIdLine(id, true) + "\n\n" + text
+        }
+        val whole = entry == null || isWholeLink(entry, data)
+        return deleteHint(id) + if (whole) "" else "\n\nAl eliminarlo se oculta solo este anime."
+    }
+
+    /**
+     * Anime del catálogo con todo lo guardado: título y portada de MAL (desde la caché, sin red),
+     * estado, fansub e ID. La portada de la carpeta en Drive, si ya se vio, manda sobre las demás.
+     */
+    private fun decorate(entry: GoogleDrivePreferences.Entry?, title: String, url: String): SAnime {
+        val data = linkDataOf(url) ?: return catalogAnime(title, url, SAnime.UNKNOWN)
+        val id = animeId(data)
+        val raw = title.removePrefix(CLOUD_PREFIX)
+        GoogleDrivePreferences.rememberAnime(preferences, id, entry?.url ?: "cloud", raw)
+        if (data.isSingle()) GoogleDrivePreferences.rememberFansub(preferences, id, FansubUtils.detect(listOf(raw)))
+
+        val (ref, manualStatus) = infoFor(entry, data)
+        val mal = ref?.let { malClient.peek(it, searchName(entry, data, raw)) }
+        val shownTitle = mal?.title ?: title
+        preferences.edit().putString("googledrive_shown_$id", shownTitle).apply()
+
+        return catalogAnime(shownTitle, url, resolveStatus(mal, manualStatus)).apply {
+            thumbnail_url = GoogleDrivePreferences.driveCover(preferences, id) ?: mal?.picture ?: ownCover(data)
+            artist = manualFansub(entry, data) ?: GoogleDrivePreferences.detectedFansub(preferences, id)
+            description = hintFor(entry, data)
+        }
+    }
+
+    /** Detecta el fansub de una carpeta con los videos de su primera página (una petición). */
+    private fun detectFolderFansub(data: LinkData) {
+        val id = animeId(data)
+        if (data.isSingle() || data.type == CLOUD_ROOT || GoogleDrivePreferences.detectedFansub(preferences, id) != null) return
+        val folderId = itemKey(data.url) ?: return
+        val result = runCatching { scraper.listFolderItemsResult(folderId, "") }.getOrNull() as? FolderResult.Success ?: return
+        val names = result.page.items.filter { it.isVideo }.map { it.title }
+        GoogleDrivePreferences.rememberFansub(preferences, id, FansubUtils.detect(names))
+    }
+
+    /** Al agregar un enlace: consulta MyAnimeList y detecta el fansub para que el catálogo ya salga completo. */
+    private fun preload(entry: GoogleDrivePreferences.Entry, anime: SAnime) {
+        val data = linkDataOf(anime.url)?.takeUnless { it.isError() } ?: return
+        // decorate() registra el anime antes de consultar.
+        decorate(entry, anime.title, anime.url)
+        detectFolderFansub(data)
+        val ref = infoFor(entry, data).first ?: return
+        malClient.resolve(ref, searchName(entry, data, anime.title))
+    }
+
+    private fun decorateBuilt(entry: GoogleDrivePreferences.Entry, anime: SAnime): SAnime = if (linkDataOf(anime.url)?.isError() == false) decorate(entry, anime.title, anime.url) else anime
 
     /**
      * Lee una carpeta guardada y la convierte en animes:
@@ -193,14 +327,7 @@ abstract class GoogleDrive :
             val fileMatch = DRIVE_FILE_REGEX.matchEntire(entry.url)
 
             val animes = if (fileMatch != null) {
-                val fileId = fileMatch.groups["id1"]?.value ?: fileMatch.groups["id2"]!!.value
-                listOf(
-                    catalogAnime(
-                        entry.name,
-                        LinkData("https://drive.google.com/uc?id=$fileId", "single", LinkDataInfo(entry.name, "")),
-                        entry.status,
-                    ),
-                )
+                listOf(decorateBuilt(entry, fileAnime(entry, fileMatch)))
             } else {
                 val match = DRIVE_FOLDER_REGEX.matchEntire(entry.url) ?: return@forEach
                 val folderId = match.groups["id"]!!.value
@@ -208,20 +335,22 @@ abstract class GoogleDrive :
 
                 // El nombre forma parte de la clave porque define el título de las entradas de una sola carpeta.
                 val cacheKey = "${entry.url}::${entry.name}"
-                val completed = entry.status == SAnime.COMPLETED
 
-                val cached = if (completed) diskCache[cacheKey] else null
+                val cached = diskCache[cacheKey]?.takeIf { list ->
+                    list.all { decorate(entry, it.title, it.url).status == SAnime.COMPLETED }
+                }
                 if (cached != null) {
                     newDiskCache[cacheKey] = cached
-                    cached.map { catalogAnime(it.title, it.url, entry.status) }
+                    cached.map { decorate(entry, it.title, it.url) }
                 } else {
                     val build = buildFolderEntry(entry, folderId, recurDepth)
                     if (build.failed) cacheable = false
+                    val decorated = build.animes.map { decorateBuilt(entry, it) }
                     // Una carpeta caída, con error o vacía nunca se guarda en disco.
-                    if (completed && build.storable) {
+                    if (build.storable && decorated.all { it.status == SAnime.COMPLETED }) {
                         newDiskCache[cacheKey] = build.animes.map { GoogleDrivePreferences.CachedAnime(it.title, it.url) }
                     }
-                    build.animes
+                    decorated
                 }
             }
 
@@ -233,7 +362,7 @@ abstract class GoogleDrive :
         if (newDiskCache != diskCache) GoogleDrivePreferences.writeCompletedCache(preferences, newDiskCache)
         updateOwners(entries, built)
 
-        return CatalogBuild(results, cacheable)
+        return CatalogBuild(results.filterNot(::isHidden), cacheable)
     }
 
     /** Actualiza el mapa "id de carpeta/archivo -> entrada guardada" (ver GoogleDrivePreferences.readOwners). */
@@ -308,23 +437,10 @@ abstract class GoogleDrive :
         return folders + rootEntry
     }
 
-    /** Nombre con el que el usuario identifica un elemento de Mi Drive en "Estado de emisión de mis carpetas". */
-    private fun cloudStatusName(data: LinkData, fallback: String): String {
-        val raw = data.info?.title ?: return fallback
-        return if (data.type == CLOUD_SINGLE) raw.substringBeforeLast('.') else raw
-    }
-
-    private fun cloudAnime(cached: GoogleDrivePreferences.CachedAnime): SAnime {
-        val status = runCatching { json.decodeFromString<LinkData>(cached.url) }.getOrNull()
-            ?.let { GoogleDrivePreferences.driveStatusFor(preferences, cloudStatusName(it, cached.title)) }
-            ?: SAnime.UNKNOWN
-        return catalogAnime(cached.title, cached.url, status)
-    }
-
     private fun loadCloudAnimes(): List<SAnime> {
         val cached = GoogleDrivePreferences.readCloudCache(preferences)
             ?: buildCloudEntries().also { if (it.isNotEmpty()) GoogleDrivePreferences.writeCloudCache(preferences, it) }
-        return cached.map { cloudAnime(it) }
+        return cached.map { decorate(null, it.title, it.url) }.filterNot(::isHidden)
     }
 
     private fun cloudErrorAnime(message: String?): SAnime = SAnime.create().apply {
@@ -384,8 +500,19 @@ abstract class GoogleDrive :
         val nameFilter = filterList.firstInstanceOrNull<NameFilter>()
         val statusFilter = filterList.firstInstanceOrNull<StatusFilter>()
 
-        val pastedUrl = urlFilter?.state?.trim().orEmpty()
-        val status = statusFilter?.state ?: SAnime.UNKNOWN
+        // Al final de la URL se acepta ::mal, ::mal=ID, ::fs=Nombre y ::e / ::c / ::d.
+        val (urlText, urlFansub) = FansubUtils.splitManual(urlFilter?.state.orEmpty())
+        val suffixes = parseLineSuffixes(urlText)
+        val pastedUrl = suffixes.body
+        val status = suffixes.statusCode?.let { GoogleDrivePreferences.statusFromCode(it.toString()) }
+            ?: statusFilter?.manualStatus
+            ?: SAnime.UNKNOWN
+        // "Automático" busca en MyAnimeList, salvo que haya un estado escrito a mano o falte el Client ID.
+        val autoMal = MalRef.Auto.takeIf { suffixes.statusCode == null && statusFilter?.isAuto == true && malClient.isConfigured }
+        val mal = suffixes.mal ?: autoMal
+        val fansub = filterList.firstInstanceOrNull<FansubFilter>()?.state?.replace(":", "")?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: urlFansub?.ifBlank { null }
 
         return if (pastedUrl.isNotBlank()) {
             val folderMatch = DRIVE_FOLDER_REGEX.matchEntire(pastedUrl)
@@ -403,11 +530,7 @@ abstract class GoogleDrive :
                     ?: folderMatch.groups["name"]?.value?.substringAfter("[")?.substringBeforeLast("]")
                     ?: folderId
 
-                GoogleDrivePreferences.addEntry(preferences, entryName, folderUrl, status)
-                cachedAnimes = null
-                detailsCache.clear()
-
-                addSinglePage(folderUrl, entryName, status)
+                addAndLoad(GoogleDrivePreferences.Entry(entryName, folderUrl, status, mal, fansub))
             } else {
                 val fileMatch = DRIVE_FILE_REGEX.matchEntire(pastedUrl)
                     ?: throw Exception("URL de Google Drive inválida")
@@ -423,27 +546,74 @@ abstract class GoogleDrive :
                     ?: fileMatch.groups["name"]?.value?.substringAfter("[")?.substringBeforeLast("]")
                     ?: fileId
 
-                GoogleDrivePreferences.addEntry(preferences, entryName, fileUrl, status)
-                cachedAnimes = null
-                detailsCache.clear()
-
-                addSinglePage(fileUrl, entryName, status, isFile = true)
+                addAndLoad(GoogleDrivePreferences.Entry(entryName, fileUrl, status, mal, fansub))
             }
-        } else if (query.isNotBlank()) {
-            val all = getPopularAnime(page)
-            AnimesPage(all.animes.filter { it.title.contains(query, ignoreCase = true) }, false)
         } else {
-            getPopularAnime(page)
+            val all = getPopularAnime(page)
+            // El filtro "Mostrar" manda; también se puede escribir "nube" o "publico" en la lupa.
+            val word = query.trim().lowercase()
+            val scopeWords = listOf("nube", "publico", "público")
+            val scope = filterList.firstInstanceOrNull<ScopeFilter>()?.state?.takeIf { it != 0 }
+                ?: when (word) {
+                    "nube" -> 1
+                    in scopeWords -> 2
+                    else -> 0
+                }
+            val text = if (word in scopeWords) "" else query.trim()
+            val results = all.animes.filter { anime ->
+                val data = linkDataOf(anime.url)
+                val cloud = data?.isCloud() == true || anime.title.startsWith("⚠️ Mi Drive")
+                (scope == 0 || cloud == (scope == 1)) && (text.isBlank() || matches(anime, data, text))
+            }
+            AnimesPage(results, false)
         }
+    }
+
+    /** Guarda el enlace, lo lee completo y consulta lo necesario para mostrarlo ya armado. */
+    private suspend fun addAndLoad(entry: GoogleDrivePreferences.Entry): AnimesPage {
+        GoogleDrivePreferences.addEntry(preferences, entry)
+        cachedAnimes = null
+        detailsCache.clear()
+
+        val animes = withContext(Dispatchers.IO) {
+            val fileMatch = DRIVE_FILE_REGEX.matchEntire(entry.url)
+            val raw = if (fileMatch != null) {
+                listOf(fileAnime(entry, fileMatch))
+            } else {
+                val match = DRIVE_FOLDER_REGEX.matchEntire(entry.url) ?: throw Exception("URL de Google Drive inválida")
+                val build = buildFolderEntry(entry, match.groups["id"]!!.value, match.groups["depth"]?.value ?: "")
+                updateOwners(GoogleDrivePreferences.getEntries(preferences), listOf(entry to build.animes))
+                build.animes
+            }
+            raw.forEach { anime -> linkDataOf(anime.url)?.let { HiddenIds.unhide(preferences, animeId(it)) } }
+            raw.forEach { preload(entry, it) }
+            raw.map { decorateBuilt(entry, it) }
+        }
+        return AnimesPage(animes, false)
+    }
+
+    /** Título, nombre propio, nombre guardado del enlace o ID. */
+    private fun matches(anime: SAnime, data: LinkData?, query: String): Boolean {
+        if (data == null || data.isError()) return anime.title.contains(query, ignoreCase = true)
+        val id = animeId(data)
+        val entryName = GoogleDrivePreferences.animeRoot(preferences, id)
+            ?.let { GoogleDrivePreferences.findByUrl(preferences, it)?.name }
+        return parseEntryId(query) == id ||
+            listOfNotNull(anime.title, GoogleDrivePreferences.animeName(preferences, id), entryName)
+                .any { it.contains(query, ignoreCase = true) }
     }
 
     // ============================== FILTERS ===============================
 
     override fun getFilterList() = AnimeFilterList(
         InfoFilter("Pega una URL de carpeta o archivo de Google Drive para agregarlo"),
+        InfoFilter("Con \"Automático\" se busca en MyAnimeList (necesita el Client ID). Para un anime exacto agrega ::mal=ID al final de la URL"),
+        SeparatorFilter(),
+        ScopeFilter(),
         SeparatorFilter(),
         UrlFilter(),
         NameFilter(),
+        FansubFilter(),
         StatusFilter(),
         SeparatorFilter(),
         InfoFilter("Deja la URL vacía para buscar por nombre"),
@@ -479,82 +649,60 @@ abstract class GoogleDrive :
         episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
     )
 
-    // El estado y la descripción se reconstruyen siempre desde las preferencias,
-    // para reflejar cambios hechos a mano en Ajustes. Lo que viene de Drive (portada y
-    // details.json) se pide al abrir la entrada, así que lo completado también se actualiza.
-    // Bloqueante (consulta Google Drive): se llama desde Dispatchers.IO.
+    // Todo se reconstruye en cada apertura desde las preferencias, MyAnimeList y Drive.
+    // Lo que venga de la carpeta (cover y details.json) manda sobre MyAnimeList.
+    // Bloqueante: se llama desde Dispatchers.IO.
     private fun applyDetails(anime: SAnime): SAnime {
-        val parsed = try {
-            json.decodeFromString<LinkData>(anime.url)
-        } catch (e: Exception) {
-            return anime
-        }
+        val data = linkDataOf(anime.url)?.takeUnless { it.isError() } ?: return anime
+        val id = animeId(data)
+        val entry = if (data.isCloud()) null else resolveEntry(data.url)
+        val name = GoogleDrivePreferences.animeName(preferences, id) ?: anime.title.removePrefix(CLOUD_PREFIX)
+        val (ref, manualStatus) = infoFor(entry, data)
+        val prefix = if (data.isCloud()) CLOUD_PREFIX else ""
+        val hint = hintFor(entry, data)
 
-        if (parsed.isError()) return anime
+        // Se limpia lo que MAL haya puesto antes; si sigue habiendo MAL, se vuelve a aplicar.
+        anime.title = prefix + name
+        anime.genre = null
+        anime.author = null
+        anime.status = manualStatus
+        anime.description = hint
+        ownCover(data)?.let { anime.thumbnail_url = it }
 
-        // Estado elegido por el usuario (null si no se puede determinar) y aviso para la descripción.
-        val userStatus: Int?
-        val hint: String
-        if (parsed.isCloud()) {
-            userStatus = GoogleDrivePreferences.driveStatusFor(preferences, cloudStatusName(parsed, anime.title))
-            hint = when (parsed.type) {
-                CLOUD_ROOT -> "Videos sueltos en la raíz de tu Google Drive, fuera de cualquier carpeta."
-                CLOUD_SINGLE -> "Archivo de tu cuenta de Google Drive."
-                else -> "Carpeta de tu cuenta de Google Drive."
-            }
-        } else {
-            val entry = resolveEntry(parsed.url)
-            userStatus = entry?.status
-            hint = removeEntryHint(entry?.name ?: anime.title, entry?.url ?: parsed.url)
-        }
-
-        // Un archivo suelto (o la entrada de videos sueltos de la raíz) no tiene carpeta
-        // propia donde buscar details.json ni cover.
-        if (parsed.isSingle() || parsed.type == CLOUD_ROOT) {
-            return anime.apply {
-                description = hint
-                userStatus?.let { status = it }
+        if (ref != null) {
+            val resolution = malClient.resolve(ref, searchName(entry, data, name))
+            anime.description = malResolutionDescription(resolution, ref, name, id, !data.isCloud())
+            (resolution as? MalResolution.Matched)?.mal?.let { mal ->
+                applyMalMetadata(anime, mal)
+                anime.title = mal.title
+                anime.status = resolveStatus(mal, manualStatus)
             }
         }
 
-        // anime.url completa como key: dos entradas pueden apuntar al mismo
-        // folderId (mismo link agregado dos veces con nombres distintos).
-        val cacheKey = anime.url
+        detectFolderFansub(data)
+        val detected = GoogleDrivePreferences.detectedFansub(preferences, id)
+        anime.artist = manualFansub(entry, data) ?: detected
 
-        val details = detailsCache[cacheKey]
-            ?: runCatching { scraper.scrapeFolderDetails(parsed.url) }.getOrNull()?.also { detailsCache[cacheKey] = it }
-            ?: return anime.apply {
-                description = hint
-                userStatus?.let { status = it }
-            }
+        // Un archivo suelto (o los videos sueltos de la raíz) no tiene carpeta propia donde buscar.
+        if (data.isSingle() || data.type == CLOUD_ROOT) return anime
 
-        return anime.apply {
-            // El nombre lo elige el usuario al guardar el enlace y nunca lo
-            // sobrescribe details.json (que puede traer algo genérico como "Folder").
-            details.coverUrl?.let { thumbnail_url = it }
-            details.author?.let { author = it }
-            details.artist?.let { artist = it }
-            details.genre?.let { genre = it }
+        // anime.url completa como key: dos entradas pueden apuntar al mismo folderId.
+        val details = detailsCache[anime.url]
+            ?: runCatching { scraper.scrapeFolderDetails(data.url) }.getOrNull()?.also { detailsCache[anime.url] = it }
+            ?: return anime
 
-            // El estado elegido por el usuario manda; details.json solo completa cuando es "desconocido".
-            val detailsStatus = details.status?.let { it.toIntOrNull() ?: SAnime.UNKNOWN }
-            val chosen = userStatus?.takeIf { it != SAnime.UNKNOWN }
-            status = chosen ?: detailsStatus ?: userStatus ?: status
-
-            // Se reconstruye desde details.description, no desde anime.description:
-            // Aniyomi/Anikku persiste ese campo entre sesiones y puede traer un hint
-            // ya escrito de una carga anterior, acumulándose en cada carga.
-            description = (details.description?.takeIf { it.isNotBlank() }?.let { "$it\n\n" } ?: "") + hint
+        GoogleDrivePreferences.setDriveCover(preferences, id, details.coverUrl)
+        details.coverUrl?.let { anime.thumbnail_url = it }
+        details.author?.let { anime.author = it }
+        details.artist?.let { anime.artist = manualFansub(entry, data) ?: it }
+        details.genre?.let { anime.genre = it }
+        // El estado elegido a mano manda; details.json completa cuando es "desconocido".
+        if (manualStatus == SAnime.UNKNOWN) {
+            details.status?.toIntOrNull()?.let { anime.status = it }
         }
+        details.description?.takeIf { it.isNotBlank() }?.let { anime.description = "$it\n\n$hint" }
+        return anime
     }
-
-    /**
-     * Texto reutilizado en la descripción de cada entrada para poder
-     * eliminarla desde Ajustes → Eliminar enlace (pegando el nombre o la
-     * URL) sin tener que buscarla a mano en "Enlaces guardados".
-     */
-    private fun removeEntryHint(entryName: String, entryUrl: String): String = "Para eliminar este enlace, copia el nombre (\"$entryName\") o la URL de abajo " +
-        "y pégala en Ajustes → Eliminar enlace:\n\n$entryUrl"
 
     // ============================== Episodes ==============================
 
@@ -648,20 +796,10 @@ abstract class GoogleDrive :
 
     // ============================= Utilities ==============================
 
-    private fun addSinglePage(url: String, entryName: String, status: Int, isFile: Boolean = false): AnimesPage {
-        val anime = if (isFile) {
-            catalogAnime(entryName, LinkData(url, "single", LinkDataInfo(entryName, "")), status)
-        } else {
-            val match = DRIVE_FOLDER_REGEX.matchEntire(url) ?: throw Exception("URL de Google Drive inválida")
-            val recurDepth = match.groups["depth"]?.value ?: ""
-
-            catalogAnime(
-                entryName,
-                LinkData("https://drive.google.com/drive/folders/${match.groups["id"]!!.value}$recurDepth", "multi"),
-                status,
-            )
-        }
-        return AnimesPage(listOf(anime), false)
+    private fun fileAnime(entry: GoogleDrivePreferences.Entry, match: MatchResult): SAnime {
+        val fileId = match.groups["id1"]?.value ?: match.groups["id2"]!!.value
+        val data = LinkData("https://drive.google.com/uc?id=$fileId", "single", LinkDataInfo(entry.name, ""))
+        return catalogAnime(entry.name, data, entry.status)
     }
 
     private fun formatBytes(bytes: Long): String = when {
@@ -686,6 +824,7 @@ abstract class GoogleDrive :
         private val COLOR_SESSION_WARNING = 0xFFFFC107.toInt()
         private val COLOR_SESSION_ERROR = 0xFFF44336.toInt()
         private const val CLOUD_PREFIX = "☁️ "
+        private val VIDEO_EXTENSIONS = listOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "flv", "wmv", "ts", "m2ts")
 
         private val DRIVE_FOLDER_REGEX = Regex(
             """(?<n>\[[^\[\];]+\])?https?:\/\/(?:docs|drive)\.google\.com\/drive(?:\/[^\/]+)*?\/folders\/(?<id>[\w-]{28,})(?:\?[^;#]+)?(?<depth>#\d+(?<range>,\d+,\d+)?)?${'$'}""",
@@ -772,6 +911,21 @@ abstract class GoogleDrive :
         android.os.Handler(android.os.Looper.getMainLooper()).post { sessionPref?.summary = sessionSummary() }
     }
 
+    // Actualiza la lista de "Restaurar animes ocultos" mientras Ajustes está abierto.
+    private var refreshHidden: () -> Unit = {}
+
+    private fun isHidden(anime: SAnime): Boolean = linkDataOf(anime.url)?.let { HiddenIds.contains(preferences, animeId(it)) } == true
+
+    /** Si el ID es de un anime dentro de un enlace, lo oculta en vez de borrar el enlace completo. */
+    private fun hideNested(input: String): Boolean {
+        val id = parseEntryId(input) ?: return false
+        val root = GoogleDrivePreferences.animeRoot(preferences, id) ?: return false
+        if (id in listOf(savedEntryId(itemKey(root) ?: root))) return false
+        HiddenIds.hide(preferences, id)
+        refreshHidden()
+        return true
+    }
+
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         // Fila informativa: es un interruptor que nunca se queda encendido (ver actionPreference).
         // Al pulsarla solo vuelve a calcular el texto.
@@ -817,25 +971,6 @@ abstract class GoogleDrive :
             },
         )
 
-        EditTextPreference(screen.context).apply {
-            key = GoogleDrivePreferences.PREF_DRIVE_STATUS
-            title = "Estado de emisión de mis carpetas"
-            summary = "Marca carpetas de Mi Drive como en emisión o completadas"
-            dialogTitle = "Estado de emisión de mis carpetas"
-            setDialogMessage(
-                "Una línea por carpeta de la raíz de tu Drive (sin el ☁️):\n\n" +
-                    "Nombre de la carpeta::e   (en emisión)\n" +
-                    "Nombre de la carpeta::c   (completado)\n" +
-                    "Nombre de la carpeta::d   (desconocido)\n\n" +
-                    "Para ver los cambios, cierra y vuelve a abrir la extensión.",
-            )
-            setDefaultValue("")
-            setOnPreferenceChangeListener { _, _ ->
-                cachedAnimes = null
-                true
-            }
-        }.also(screen::addPreference)
-
         val folderListPref = EditTextPreference(screen.context).apply {
             key = GoogleDrivePreferences.PREF_KEY
             title = "Enlaces guardados"
@@ -843,8 +978,7 @@ abstract class GoogleDrive :
             dialogTitle = "Enlaces guardados"
             setDialogMessage(
                 "Una entrada por línea.\n\nEjemplo:\nNombre::URL de Google Drive\n\n" +
-                    "Para indicar el estado de emisión, agrega al final ::e (en emisión), " +
-                    "::c (completado) o ::d (desconocido).\n" +
+                    "Al final puedes agregar ::mal o ::mal=12345 (MyAnimeList), ::e, ::c o ::d (estado) y ::fs=Fansub.\n" +
                     "Ejemplo: Mi anime::https://drive.google.com/drive/folders/abc123::c\n\n" +
                     "Las entradas marcadas como completadas se leen una sola vez y se guardan; si una cambia " +
                     "o se elimina, usa \"Recargar enlaces guardados\".\n\n" +
@@ -859,23 +993,65 @@ abstract class GoogleDrive :
             }
         }.also(screen::addPreference)
 
+        lateinit var infoEditPref: EditTextPreference
+        infoEditPref = EditTextPreference(screen.context).apply {
+            key = GoogleDrivePreferences.PREF_INFO_INPUT_KEY
+            title = MAL_INFO_SETTING
+            summary = "Usa el ID del anime para elegir su ficha de MyAnimeList, su estado o su fansub"
+            dialogTitle = MAL_INFO_SETTING
+            setDialogMessage(
+                "Una línea por anime, con el ID que aparece en su descripción:\n\n" +
+                    "ID=a3f9c2b1::mal -- busca en MyAnimeList con su nombre\n" +
+                    "ID=a3f9c2b1::mal=12345 -- anime exacto\n" +
+                    "ID=a3f9c2b1::e o ::c -- estado manual, sin MyAnimeList\n" +
+                    "ID=a3f9c2b1::d -- quita la info\n" +
+                    "ID=a3f9c2b1::fs=Nombre -- fansub (::fs= vacío vuelve a detectarlo)",
+            )
+            setDefaultValue("")
+            setOnPreferenceChangeListener { _, newValue ->
+                var applied = 0
+                (newValue as String).lines().forEach { line ->
+                    val (rest, fansub) = FansubUtils.splitManual(line.trim())
+                    val id = parseEntryId(parseLineSuffixes(rest).body) ?: return@forEach
+                    val edits = parseInfoEdits(rest)
+                    if (edits.isNotEmpty()) GoogleDrivePreferences.saveInfoEdits(preferences, edits)
+                    if (fansub != null) GoogleDrivePreferences.setManualFansub(preferences, id, fansub)
+                    // ::d sin ::fs también quita el fansub escrito a mano.
+                    if (fansub == null && edits.any { it.override.isReset }) GoogleDrivePreferences.setManualFansub(preferences, id, null)
+                    if (fansub != null || edits.isNotEmpty()) applied++
+                }
+                val message = if (applied == 0) {
+                    "No encontré líneas válidas. Usa ID=...::mal, ID=...::c o ID=...::fs=Nombre"
+                } else {
+                    cachedAnimes = null
+                    "Info aplicada: $applied"
+                }
+                Toast.makeText(screen.context, message, Toast.LENGTH_LONG).show()
+                android.os.Handler(android.os.Looper.getMainLooper()).post { infoEditPref.text = "" }
+                true
+            }
+        }
+        screen.addPreference(infoEditPref)
+
         lateinit var removeEntryPref: EditTextPreference
         removeEntryPref = EditTextPreference(screen.context).apply {
             key = GoogleDrivePreferences.REMOVE_ENTRY_KEY
-            title = "Eliminar enlace"
-            summary = "Pega aquí el nombre o el link de Google Drive del enlace que quieres quitar"
-            dialogTitle = "Eliminar enlace"
+            title = REMOVE_ENTRY_SETTING
+            summary = "Pega aquí el ID (ID=...) que aparece en la descripción del anime"
+            dialogTitle = REMOVE_ENTRY_SETTING
             setDialogMessage(
-                "Pega el nombre o la URL de Google Drive de la entrada que quieres quitar (puedes copiarlos desde " +
-                    "la descripción de esa entrada en el catálogo).\n\n" +
-                    "Si el nombre pegado coincide con más de una entrada guardada, no se elimina ninguna " +
-                    "(usa la URL en ese caso, para no borrar la equivocada).\n\n" +
-                    "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
+                "Pega el ID que aparece en la descripción del anime.\n\n" +
+                    "Si el anime viene de una carpeta con subcarpetas, se oculta solo ese. Para quitar todo el enlace, borra su línea en Enlaces guardados. " +
+                    "Los elementos de Mi Drive no se pueden eliminar desde aquí.",
             )
             setDefaultValue("")
             setOnPreferenceChangeListener { _, newValue ->
                 val lineToRemove = (newValue as String).trim()
-                if (lineToRemove.isNotBlank()) {
+                if (hideNested(lineToRemove)) {
+                    cachedAnimes = null
+                    Toast.makeText(screen.context, "Anime oculto; el enlace se mantiene", Toast.LENGTH_LONG).show()
+                    android.os.Handler(android.os.Looper.getMainLooper()).post { removeEntryPref.text = "" }
+                } else if (lineToRemove.isNotBlank()) {
                     val updated = GoogleDrivePreferences.removeEntryByLine(preferences, lineToRemove)
                     cachedAnimes = null
                     detailsCache.clear()
@@ -890,6 +1066,45 @@ abstract class GoogleDrive :
             }
         }
         screen.addPreference(removeEntryPref)
+
+        val restorePref = MultiSelectListPreference(screen.context).apply {
+            key = "googledrive_restore_hidden"
+            title = "Restaurar animes ocultos"
+            dialogTitle = "Marca los que quieres mostrar"
+            setDefaultValue(emptySet<String>())
+        }
+
+        fun fillHidden() {
+            val hidden = HiddenIds.all(preferences)
+                .map { id ->
+                    val name = preferences.getString("googledrive_shown_$id", null)
+                        ?: GoogleDrivePreferences.animeName(preferences, id)
+                        ?: "Sin nombre"
+                    id to "$name  ($id)"
+                }
+                .sortedBy { it.second.lowercase() }
+            restorePref.entries = hidden.map { it.second }.toTypedArray()
+            restorePref.entryValues = hidden.map { it.first }.toTypedArray()
+            restorePref.values = emptySet()
+            restorePref.isEnabled = hidden.isNotEmpty()
+            restorePref.summary = if (hidden.isEmpty()) "No hay animes ocultos" else "Ocultos: ${hidden.size}"
+        }
+
+        restorePref.setOnPreferenceChangeListener { _, newValue ->
+            val selected = (newValue as Set<*>).filterIsInstance<String>()
+            selected.forEach { HiddenIds.unhide(preferences, it) }
+            if (selected.isNotEmpty()) {
+                cachedAnimes = null
+                Toast.makeText(screen.context, "Restaurados: ${selected.size}", Toast.LENGTH_LONG).show()
+                android.os.Handler(android.os.Looper.getMainLooper()).post { fillHidden() }
+            }
+            false
+        }
+        refreshHidden = ::fillHidden
+        fillHidden()
+        screen.addPreference(restorePref)
+
+        screen.addMalClientIdPreference(preferences)
 
         screen.addPreference(
             actionPreference(

@@ -7,11 +7,12 @@ enum class CoverKind { FILE, FOLDER, TREE, DISK }
 
 // Todas las extensiones usan el mismo dibujo; solo cambia la paleta de cada servicio.
 // [id] forma parte del nombre del archivo guardado.
-class CoverPalette(val id: String, val bg: Int, val main: Int, val accent: Int) {
+class CoverPalette(val id: String, val bg: Int, val main: Int, val accent: Int, val detail: Int = bg) {
     companion object {
         val MEDIAFIRE = CoverPalette("mediafire", 0xFF1F62B8.toInt(), 0xFFFFFFFF.toInt(), 0xFFBCD6F5.toInt())
         val GOFILE = CoverPalette("gofile", 0xFF2B303A.toInt(), 0xFFFFFFFF.toInt(), 0xFFF2B84B.toInt())
         val DRIME = CoverPalette("drime", 0xFF12715A.toInt(), 0xFFFFFFFF.toInt(), 0xFFB9E6D6.toInt())
+        val GDRIVE = CoverPalette("gdrive", 0xFF4285F4.toInt(), 0xFFFFFFFF.toInt(), 0xFFF4B400.toInt(), 0xFF0F9D58.toInt())
     }
 }
 
@@ -48,7 +49,7 @@ internal object CoverArt {
                 c.roundRect(38, 62, 56, 70, 4, p.main)
                 c.fillPath(p.bg) { polygon(76, 62, 94, 62, 94, 80) }
                 c.fillPath(p.accent) { polygon(76, 62, 94, 80, 80, 80, 76, 76) }
-                c.fillPath(p.bg) { polygon(56, 90, 56, 118, 78, 104) }
+                c.fillPath(p.detail) { polygon(56, 90, 56, 118, 78, 104) }
             }
 
             CoverKind.FOLDER -> {
