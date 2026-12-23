@@ -11,6 +11,7 @@ class CoverPalette(val id: String, val bg: Int, val main: Int, val accent: Int) 
     companion object {
         val MEDIAFIRE = CoverPalette("mediafire", 0xFF1F62B8.toInt(), 0xFFFFFFFF.toInt(), 0xFFBCD6F5.toInt())
         val GOFILE = CoverPalette("gofile", 0xFF2B303A.toInt(), 0xFFFFFFFF.toInt(), 0xFFF2B84B.toInt())
+        val DRIME = CoverPalette("drime", 0xFF12715A.toInt(), 0xFFFFFFFF.toInt(), 0xFFB9E6D6.toInt())
     }
 }
 

@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "Drime"
-    versionCode = 7
+    versionCode = 8
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
@@ -19,4 +19,6 @@ yuzono {
 dependencies {
     implementation(project(":lib:filenameutils"))
     implementation(project(":lib:drimeextractor"))
+    implementation(project(":lib:malclient"))
+    implementation(project(":lib:covers"))
 }
