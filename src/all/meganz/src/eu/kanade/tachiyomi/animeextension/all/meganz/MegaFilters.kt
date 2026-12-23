@@ -43,3 +43,5 @@ class ShowFilter :
             else -> CatalogScope.ALL
         }
 }
+
+class FansubFilter : AnimeFilter.Text("Fansub (opcional)", "")

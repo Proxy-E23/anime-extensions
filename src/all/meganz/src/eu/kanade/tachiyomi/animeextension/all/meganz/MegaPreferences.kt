@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.animeextension.all.meganz
 
 import android.content.SharedPreferences
+import aniyomi.lib.filenameutils.FansubUtils
 import aniyomi.lib.malclient.InfoEdit
 import aniyomi.lib.malclient.InfoOverride
 import aniyomi.lib.malclient.MalRef
@@ -27,7 +28,7 @@ object MegaPreferences {
      * [status] usa los valores de SAnime (UNKNOWN, ONGOING, COMPLETED). [mal] viene del sufijo
      * ::mal o ::mal=ID; con él, el estado lo decide MyAnimeList y [status] queda de respaldo.
      */
-    data class Entry(val name: String, val url: String, val status: Int = SAnime.UNKNOWN, val mal: MalRef? = null)
+    data class Entry(val name: String, val url: String, val status: Int = SAnime.UNKNOWN, val mal: MalRef? = null, val fansub: String? = null)
 
     const val PREF_KEY = "meganz_folder_list"
     const val REMOVE_ENTRY_KEY = "meganz_remove_entry"
@@ -64,18 +65,20 @@ object MegaPreferences {
         val name = line.substring(0, idx).trim()
         val rest = line.substring(idx + 2).trim()
 
-        val suffixes = parseLineSuffixes(rest)
+        val (withoutFansub, fansub) = FansubUtils.splitManual(rest)
+        val suffixes = parseLineSuffixes(withoutFansub)
         val url = suffixes.body
         val status = suffixes.statusCode?.let { statusFromCode(it.toString()) } ?: SAnime.UNKNOWN
 
         if (name.isBlank() || url.isBlank()) return null
-        return Entry(name, url, status, suffixes.mal)
+        return Entry(name, url, status, suffixes.mal, fansub?.ifBlank { null })
     }
 
     private fun formatLine(entry: Entry): String = buildString {
         append(entry.name).append("::").append(entry.url)
         statusToCode(entry.status)?.let { append("::").append(it) }
         entry.mal?.let { append(it.toSuffix()) }
+        entry.fansub?.let { append("::fs=").append(it) }
     }
 
     /**
@@ -92,6 +95,24 @@ object MegaPreferences {
             status = override.statusCode?.let { statusFromCode(it.toString()) } ?: entry.status,
             mal = override.resolveMal(entry.mal),
         )
+    }
+
+    // Fansub escrito a mano por ID. Vacío significa "usar el detectado", aunque la línea del enlace traiga uno.
+    private const val FANSUB_KEY_PREFIX = "meganz_fansub_"
+    private const val FANSUB_AUTO_KEY_PREFIX = "meganz_fansub_auto_"
+
+    fun manualFansub(prefs: SharedPreferences, id: String): String? = prefs.getString(FANSUB_KEY_PREFIX + id, null)
+
+    fun setManualFansub(prefs: SharedPreferences, id: String, fansub: String?) {
+        val key = FANSUB_KEY_PREFIX + id
+        prefs.edit().apply { if (fansub == null) remove(key) else putString(key, fansub) }.apply()
+    }
+
+    fun detectedFansub(prefs: SharedPreferences, id: String): String? = prefs.getString(FANSUB_AUTO_KEY_PREFIX + id, null)
+
+    fun rememberFansub(prefs: SharedPreferences, id: String, fansub: String?) {
+        if (detectedFansub(prefs, id) == fansub) return
+        prefs.edit().putString(FANSUB_AUTO_KEY_PREFIX + id, fansub).apply()
     }
 
     fun isTreeFolder(prefs: SharedPreferences, key: String): Boolean = prefs.getStringSet(TREE_FOLDERS_KEY, emptySet())?.contains(key) == true
@@ -152,9 +173,9 @@ object MegaPreferences {
             .map { withOverride(it, overrides.forEntry(it.name, savedEntryId(it.url))) }
     }
 
-    fun addEntry(prefs: SharedPreferences, name: String, url: String, status: Int = SAnime.UNKNOWN, mal: MalRef? = null) {
+    fun addEntry(prefs: SharedPreferences, name: String, url: String, status: Int = SAnime.UNKNOWN, mal: MalRef? = null, fansub: String? = null) {
         val current = prefs.getString(PREF_KEY, "") ?: ""
-        val newLine = formatLine(Entry(name, url, status, mal))
+        val newLine = formatLine(Entry(name, url, status, mal, fansub))
         val updated = if (current.isBlank()) newLine else "$current\n$newLine"
         prefs.edit().putString(PREF_KEY, updated).apply()
     }

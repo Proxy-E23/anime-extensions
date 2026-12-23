@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "MEGA"
-    versionCode = 33
+    versionCode = 34
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
@@ -20,4 +20,5 @@ dependencies {
     implementation(project(":lib:megaextractor"))
     implementation(project(":lib:malclient"))
     implementation(project(":lib:filenameutils"))
+    implementation(project(":lib:covers"))
 }

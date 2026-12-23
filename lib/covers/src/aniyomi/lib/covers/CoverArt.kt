@@ -12,6 +12,8 @@ class CoverPalette(val id: String, val bg: Int, val main: Int, val accent: Int, 
         val MEDIAFIRE = CoverPalette("mediafire", 0xFF1F62B8.toInt(), 0xFFFFFFFF.toInt(), 0xFFBCD6F5.toInt())
         val GOFILE = CoverPalette("gofile", 0xFF2B303A.toInt(), 0xFFFFFFFF.toInt(), 0xFFF2B84B.toInt())
         val DRIME = CoverPalette("drime", 0xFF12715A.toInt(), 0xFFFFFFFF.toInt(), 0xFFB9E6D6.toInt())
+        val MEGA = CoverPalette("mega", 0xFFB5292F.toInt(), 0xFFFFFFFF.toInt(), 0xFFF0C2C4.toInt())
+        val TRANSFER = CoverPalette("transfer", 0xFF1F2A44.toInt(), 0xFFFFFFFF.toInt(), 0xFF6CB6FF.toInt())
         val GDRIVE = CoverPalette("gdrive", 0xFF4285F4.toInt(), 0xFFFFFFFF.toInt(), 0xFFF4B400.toInt(), 0xFF0F9D58.toInt())
     }
 }
