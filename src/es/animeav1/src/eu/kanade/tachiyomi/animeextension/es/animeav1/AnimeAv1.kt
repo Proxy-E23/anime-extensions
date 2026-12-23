@@ -38,7 +38,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
+import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 
 @Source
 abstract class AnimeAv1 :
@@ -83,6 +85,13 @@ abstract class AnimeAv1 :
         // Orden en que se prueban los servidores de confianza. El resto va despues, en el orden del
         // sitio, y HLS siempre al final.
         private val SERVER_PRIORITY = listOf("transfer", "mega", "mp4upload", "voe")
+
+        // Fechas de episodios: se guardan para que no cambien entre actualizaciones.
+        private const val PREF_EPISODE_DATES_PREFIX = "episode_dates_"
+        private const val MAX_DATE_REQUESTS = 5
+        private const val WEEK_MILLIS = 7 * 24 * 60 * 60 * 1000L
+        private val PUBLISHED_AT_REGEX = Regex("""publishedAt\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})""")
+        private val CREATED_AT_REGEX = Regex("""createdAt\s*:\s*"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})""")
 
         private val QUALITY_REGEX = Regex("""(\d+)p""")
         private val SERVER_REGEX = Regex("""\{\s*server\s*:\s*"([^"]*)"\s*,\s*url\s*:\s*"([^"]*)"\s*\}""")
@@ -143,19 +152,74 @@ abstract class AnimeAv1 :
     override fun episodeListParse(response: Response): List<SEpisode> {
         val doc = response.useAsJsoup()
         val script = doc.selectFirst("script:containsData(node_ids)")?.data().orEmpty()
-        val baseUrl = doc.location().substringBefore("?").substringBefore("#")
+        val animeUrl = doc.location().substringBefore("?").substringBefore("#")
         val episodes = EPISODE_LIST_REGEX.find(script)?.let {
             EPISODE_REGEX.findAll(it.groupValues[1]).map { match ->
                 val number = match.groupValues[2]
                 SEpisode.create().apply {
                     name = "Episodio $number"
                     episode_number = number.toFloatOrNull() ?: 0F
-                    setUrlWithoutDomain("$baseUrl/$number")
+                    setUrlWithoutDomain("$animeUrl/$number")
                 }
             }.toList()
         }.orEmpty()
 
+        setEpisodeDates(animeUrl, episodes)
+
         return episodes.reversed()
+    }
+
+    // Recibe los episodios en orden ascendente. Solo consulta la fecha real de los nuevos
+    // (la primera vez, solo la del ultimo); el resto se calcula restando semanas.
+    private fun setEpisodeDates(animeUrl: String, episodes: List<SEpisode>) {
+        if (episodes.isEmpty()) return
+
+        val key = PREF_EPISODE_DATES_PREFIX + animeUrl.toHttpUrl().encodedPath
+        val stored = preferences.getString(key, null)
+            ?.let { runCatching { it.parseAs<Map<String, Long>>() }.getOrNull() }
+            .orEmpty()
+        val lastStored = stored.keys.maxOfOrNull { it.toFloatOrNull() ?: 0F }
+
+        val toFetch = if (lastStored == null) {
+            listOf(episodes.last())
+        } else {
+            episodes.filter {
+                it.episode_number.toString() !in stored &&
+                    (it.episode_number > lastStored || it === episodes.last())
+            }.takeLast(MAX_DATE_REQUESTS)
+        }
+        // Si una consulta falla, falla toda la actualizacion y se reintenta despues.
+        val fetched = toFetch.associate { it.episode_number.toString() to fetchEpisodeDate("$animeUrl/${it.numberText()}") }
+
+        val known = stored + fetched
+        val dates = mutableMapOf<String, Long>()
+        var newerDate = 0L
+        episodes.asReversed().forEach { episode ->
+            val number = episode.episode_number.toString()
+            val date = known[number] ?: (newerDate - WEEK_MILLIS)
+            episode.date_upload = date
+            dates[number] = date
+            newerDate = date
+        }
+
+        preferences.edit().putString(key, (stored + dates).toJsonString()).apply()
+    }
+
+    private fun SEpisode.numberText() = url.substringAfterLast("/")
+
+    private fun fetchEpisodeDate(url: String): Long {
+        val script = client.newCall(GET(url, headers)).execute().use { response ->
+            check(response.isSuccessful) { "Fecha del episodio: HTTP ${response.code}" }
+            response.useAsJsoup().selectFirst("script:containsData(node_ids)")?.data().orEmpty()
+        }
+        // Se limita al bloque del episodio: el anime tiene su propio createdAt.
+        val episode = script.substringAfter("episode:{", "").substringBefore("embeds:")
+        val match = PUBLISHED_AT_REGEX.find(episode) ?: CREATED_AT_REGEX.find(episode)
+        val text = checkNotNull(match) { "No se encontro la fecha del episodio" }.groupValues[1]
+        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return checkNotNull(format.parse(text.replace(' ', 'T'))).time
     }
 
     override fun seasonListParse(response: Response): List<SAnime> = throw UnsupportedOperationException()
