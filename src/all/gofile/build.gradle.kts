@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "Gofile"
-    versionCode = 8
+    versionCode = 9
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
