@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "Wing Zero Plus"
-    versionCode = 18
+    versionCode = 19
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 

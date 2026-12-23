@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "El Abismo de Darkrai"
-    versionCode = 12
+    versionCode = 13
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
