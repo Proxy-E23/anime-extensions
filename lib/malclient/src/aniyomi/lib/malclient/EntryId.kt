@@ -24,7 +24,7 @@ fun savedEntryIdText(source: String): String = ID_PREFIX + savedEntryId(source)
 /** Clave canónica de un ID, la que se usa para emparejar ediciones: "id=a3f9c2b1". */
 fun entryIdKey(id: String): String = ID_PREFIX + id.lowercase()
 
-private val entryIdRegex = Regex("""(?i)^\s*id\s*=\s*([0-9a-f]{$ID_LENGTH})\s*$""")
+private val entryIdRegex = Regex("""(?i)^\s*(?:id\s*=\s*)?([0-9a-f]{$ID_LENGTH})\s*$""")
 
 /** Si [input] es un ID ("id=a3f9c2b1") devuelve el ID en minúsculas; si es un nombre o una URL, null. */
 fun parseEntryId(input: String): String? = entryIdRegex.find(input)?.groupValues?.get(1)?.lowercase()

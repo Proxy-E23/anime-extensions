@@ -5,7 +5,28 @@ import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
+import aniyomi.lib.covers.CoverKind
+import aniyomi.lib.covers.CoverPalette
+import aniyomi.lib.covers.OwnCovers
+import aniyomi.lib.filenameutils.FansubUtils
 import aniyomi.lib.filenameutils.FilenameUtils
+import aniyomi.lib.malclient.MAL_INFO_SETTING
+import aniyomi.lib.malclient.MalClient
+import aniyomi.lib.malclient.MalClientIdStore
+import aniyomi.lib.malclient.MalRef
+import aniyomi.lib.malclient.MalResolution
+import aniyomi.lib.malclient.REMOVE_ENTRY_SETTING
+import aniyomi.lib.malclient.addMalClientIdPreference
+import aniyomi.lib.malclient.applyMalMetadata
+import aniyomi.lib.malclient.deleteHint
+import aniyomi.lib.malclient.malResolutionDescription
+import aniyomi.lib.malclient.nestedSearchName
+import aniyomi.lib.malclient.parseEntryId
+import aniyomi.lib.malclient.parseInfoEdits
+import aniyomi.lib.malclient.parseLineSuffixes
+import aniyomi.lib.malclient.resolveMal
+import aniyomi.lib.malclient.resolveStatus
+import aniyomi.lib.malclient.savedEntryId
 import aniyomi.lib.mediafireextractor.MediaFireExtractor
 import aniyomi.lib.mediafireextractor.MediaFireFolderEntry
 import aniyomi.lib.mediafireextractor.MediaFireLink
@@ -50,6 +71,9 @@ abstract class MediaFireSrc :
 
     private val extractor by lazy { MediaFireExtractor(client, browserHeaders, baseUrl) }
 
+    // MyAnimeList: el Client ID se comparte con las demás extensiones que usan la lib.
+    private val malClient by lazy { MalClient(client, { MalClientIdStore.read(preferences) }) }
+
     // Caché en memoria de nombres de archivo ya resueltos (quickkey -> filename).
     private val fileNameCache = mutableMapOf<String, String>()
 
@@ -63,28 +87,112 @@ abstract class MediaFireSrc :
 
     // ── Expansión recursiva ───────────────────────────────────────────────────
 
-    /** Anime ya expandido (o restaurado de la caché) con el estado y la descripción de su entrada guardada. */
-    private fun entryAnime(title: String, url: String, entry: MediaFirePreferences.Entry): SAnime = SAnime.create().apply {
-        this.title = title
-        this.url = url
-        status = entry.status
-        initialized = true
-        description = removeEntryHint(entry.name, entry.url)
+    private val missingText = "Esta carpeta fue eliminada o el link ya no es válido."
+
+    private fun linkKey(url: String): String? = when (val link = extractor.parseLink(url)) {
+        is MediaFireLink.File -> link.quickkey
+        is MediaFireLink.Folder -> link.key
+        null -> null
+    }
+
+    // El ID sale del tipo y la clave de MediaFire, sin el nombre: renombrar no lo cambia.
+    private fun animeId(url: String): String = savedEntryId(
+        when (val ref = parseAnimeUrl(url)) {
+            is AnimeUrlRef.Missing -> "missing::${linkKey(ref.entryUrl)}"
+            is AnimeUrlRef.RootFile -> "file::${linkKey(ref.entryUrl)}"
+            is AnimeUrlRef.RootFolder -> "folder::${linkKey(ref.entryUrl)}"
+            is AnimeUrlRef.ExpandedFile -> "file::${ref.quickkey}"
+            is AnimeUrlRef.ExpandedFolder -> "folder::${ref.key}"
+        },
+    )
+
+    /** true si el anime representa el enlace completo y no una parte de él. */
+    private fun isWholeLink(entry: MediaFirePreferences.Entry, url: String): Boolean = when (val ref = parseAnimeUrl(url)) {
+        is AnimeUrlRef.RootFile, is AnimeUrlRef.RootFolder -> true
+        is AnimeUrlRef.ExpandedFolder -> ref.key == linkKey(entry.url)
+        else -> false
+    }
+
+    /** Estado manual y referencia de MAL de un anime: lo escrito por su ID manda sobre la línea del enlace. */
+    private fun infoFor(entry: MediaFirePreferences.Entry, url: String): Pair<MalRef?, Int> {
+        val override = MediaFirePreferences.getInfoOverride(preferences, animeId(url))
+        // Un ::mal=ID en la línea solo vale si el enlace es un único anime; ::mal (automático) vale para todos.
+        val lineMal = entry.mal?.takeIf { it == MalRef.Auto || isWholeLink(entry, url) }
+        val status = override?.statusCode?.let { MediaFirePreferences.statusFromCode(it.toString()) } ?: entry.status
+        return override.resolveMal(lineMal) to status
+    }
+
+    /** El fansub escrito por ID manda sobre el de la línea del enlace, y este sobre el detectado. */
+    private fun fansubFor(entry: MediaFirePreferences.Entry, url: String): String? {
+        val id = animeId(url)
+        val manual = MediaFirePreferences.manualFansub(preferences, id) ?: entry.fansub
+        return manual?.ifBlank { null } ?: MediaFirePreferences.detectedFansub(preferences, id)
+    }
+
+    private fun plainDescription(entry: MediaFirePreferences.Entry, url: String): String = deleteHint(animeId(url)) +
+        if (isWholeLink(entry, url)) "" else "\n\nAl eliminarlo se quita el enlace completo."
+
+    /** Portada propia: archivo suelto o carpeta. */
+    private fun ownCover(url: String): String? {
+        val kind = when (parseAnimeUrl(url)) {
+            is AnimeUrlRef.RootFile, is AnimeUrlRef.ExpandedFile -> CoverKind.FILE
+            else -> CoverKind.FOLDER
+        }
+        return OwnCovers.url(kind, CoverPalette.MEDIAFIRE)
+    }
+
+    // Nombre real del enlace en MediaFire, para encontrarlo aunque se haya guardado con otro nombre.
+    private fun sourceNameKey(key: String) = "mediafire_source_name_$key"
+
+    private fun rememberSourceName(key: String, name: () -> String?) {
+        if (preferences.contains(sourceNameKey(key))) return
+        val value = runCatching(name).getOrNull() ?: return
+        preferences.edit().putString(sourceNameKey(key), value).apply()
+    }
+
+    /** Portada, título y estado salen de la caché de MAL, sin pedir nada a la red. */
+    private fun toSAnime(entry: MediaFirePreferences.Entry, item: MediaFirePreferences.CachedAnime): SAnime = SAnime.create().apply {
+        val id = animeId(item.url)
+        MediaFirePreferences.rememberAnime(preferences, id, linkKey(entry.url).orEmpty(), item.title)
+        MediaFirePreferences.rememberFansub(preferences, id, item.fansub)
+        val (ref, manualStatus) = infoFor(entry, item.url)
+        val mal = ref?.let { malClient.peek(it, nestedSearchName(item.title, entry.name)) }
+        url = item.url
+        title = mal?.title ?: item.title
+        thumbnail_url = mal?.picture ?: ownCover(item.url)
+        artist = fansubFor(entry, item.url)
+        status = resolveStatus(mal, manualStatus)
+        description = plainDescription(entry, item.url)
+    }
+
+    /** Consulta MyAnimeList al agregar un enlace, para que el catálogo ya muestre portada, título y estado. */
+    private fun preloadMal(entry: MediaFirePreferences.Entry, item: MediaFirePreferences.CachedAnime) {
+        val ref = infoFor(entry, item.url).first ?: return
+        malClient.resolve(ref, nestedSearchName(item.title, entry.name))
+    }
+
+    private fun missingAnime(entry: MediaFirePreferences.Entry): SAnime = SAnime.create().apply {
+        title = "❌ ${entry.name} (Carpeta eliminada o inválida)"
+        thumbnail_url = "https://http.cat/404"
+        url = "missing::${entry.url}"
+        status = SAnime.UNKNOWN
+        val id = animeId(url)
+        MediaFirePreferences.rememberAnime(preferences, id, linkKey(entry.url).orEmpty(), entry.name)
+        description = "$missingText\n\n" + deleteHint(id)
     }
 
     private fun expandFolder(
-        entry: MediaFirePreferences.Entry,
         key: String,
         folderName: String,
         parentTitle: String,
         depth: Int = 0,
-    ): List<SAnime> {
+    ): List<MediaFirePreferences.CachedAnime> {
         if (depth > 10) return emptyList()
 
         val subFolders = extractor.listSubFolders(key)
         val videoFiles = extractor.listFiles(key).filter { isVideo(it.filename) }
 
-        val results = mutableListOf<SAnime>()
+        val results = mutableListOf<MediaFirePreferences.CachedAnime>()
 
         if (subFolders.isEmpty()) {
             if (videoFiles.isNotEmpty()) {
@@ -93,7 +201,11 @@ abstract class MediaFireSrc :
                 } else {
                     "$parentTitle - $folderName"
                 }
-                results += entryAnime(displayTitle, "folder::$key::$folderName", entry)
+                results += MediaFirePreferences.CachedAnime(
+                    displayTitle,
+                    "folder::$key::$folderName",
+                    FansubUtils.detect(videoFiles.map { it.filename }),
+                )
             }
         } else {
             videoFiles.forEach { file ->
@@ -102,13 +214,16 @@ abstract class MediaFireSrc :
                 } else {
                     "$parentTitle - ${file.filename.substringBeforeLast('.')}"
                 }
-                results += entryAnime(displayTitle, "file::${file.quickkey}::${file.filename}", entry)
+                results += MediaFirePreferences.CachedAnime(
+                    displayTitle,
+                    "file::${file.quickkey}::${file.filename}",
+                    FansubUtils.detect(listOf(file.filename)),
+                )
             }
 
             subFolders.forEach { sub ->
                 val subTitle = if (parentTitle.isBlank()) folderName else parentTitle
                 results += expandFolder(
-                    entry = entry,
                     key = sub.key,
                     folderName = sub.name,
                     parentTitle = subTitle,
@@ -122,34 +237,25 @@ abstract class MediaFireSrc :
 
     // ── Catálogo ──────────────────────────────────────────────────────────────
 
-    /** Texto en la descripción de cada entrada para poder eliminarla desde Ajustes → Eliminar enlace. */
-    private fun removeEntryHint(entryName: String, entryUrl: String): String = "Para eliminar este enlace, copia el nombre (\"$entryName\") o la URL de abajo " +
-        "y pégala en Ajustes → Eliminar enlace:\n\n$entryUrl"
-
-    private fun buildSingleFileAnime(entry: MediaFirePreferences.Entry): SAnime = entryAnime(entry.name, "file::${entry.url}", entry)
-
-    /** Detecta si la carpeta fue eliminada; si no, la expande en episodios. */
-    private fun buildFolderAnime(entry: MediaFirePreferences.Entry, key: String): List<SAnime> {
-        if (extractor.isFolderMissing(key)) {
-            return listOf(
-                SAnime.create().apply {
-                    title = "❌ ${entry.name} (Carpeta eliminada o inválida)"
-                    thumbnail_url = "https://http.cat/404"
-                    url = "missing::${entry.url}"
-                    status = SAnime.UNKNOWN
-                    description = "Esta carpeta fue eliminada o el link ya no es válido.\n\n" + removeEntryHint(entry.name, entry.url)
-                },
+    /** Animes (título propio y URL) que salen de un enlace; null si la carpeta ya no existe. */
+    private fun listAnimes(entry: MediaFirePreferences.Entry, link: MediaFireLink): List<MediaFirePreferences.CachedAnime>? = when (link) {
+        is MediaFireLink.File -> {
+            rememberSourceName(link.quickkey) { link.filename }
+            listOf(
+                MediaFirePreferences.CachedAnime(entry.name, "file::${entry.url}", FansubUtils.detect(listOfNotNull(link.filename))),
             )
         }
-
-        return expandFolder(entry = entry, key = key, folderName = entry.name, parentTitle = "")
+        is MediaFireLink.Folder -> if (extractor.isFolderMissing(link.key)) {
+            null
+        } else {
+            rememberSourceName(link.key) { extractor.fetchFolderName(link.key) }
+            expandFolder(key = link.key, folderName = entry.name, parentTitle = "")
+        }
     }
 
     /**
-     * Enlaces guardados. Las carpetas marcadas como completadas se guardan en disco y no
-     * se vuelven a pedir (ni se comprueba si siguen existiendo); las demás (en emisión o
-     * desconocido) se leen una vez por sesión. Los archivos únicos no piden nada al
-     * construirse, así que no necesitan caché.
+     * Las carpetas completadas (a mano o según MyAnimeList) se guardan en disco y no se
+     * vuelven a pedir; las demás se leen una vez por sesión.
      */
     private fun buildEntryAnimes(entries: List<MediaFirePreferences.Entry>): List<SAnime> {
         val diskCache = MediaFirePreferences.readCompletedCache(preferences)
@@ -157,29 +263,21 @@ abstract class MediaFireSrc :
         val results = mutableListOf<SAnime>()
 
         entries.forEach { entry ->
-            when (val link = extractor.parseLink(entry.url)) {
-                is MediaFireLink.File -> results += buildSingleFileAnime(entry)
-                is MediaFireLink.Folder -> {
-                    val completed = entry.status == SAnime.COMPLETED
-                    // El nombre forma parte de la clave porque define los títulos ("Nombre - Subcarpeta").
-                    val cacheKey = "${link.key}::${entry.name}"
+            val link = extractor.parseLink(entry.url) ?: return@forEach
+            // El nombre forma parte de la clave porque define los títulos ("Nombre - Subcarpeta").
+            val cacheKey = "${linkKey(entry.url)}::${entry.name}"
 
-                    val cached = if (completed) diskCache[cacheKey] else null
-                    if (cached != null) {
-                        newDiskCache[cacheKey] = cached
-                        cached.forEach { results += entryAnime(it.title, it.url, entry) }
-                    } else {
-                        val animes = buildFolderAnime(entry, link.key)
-                        results += animes
-                        // Una carpeta caída ("missing::") o vacía nunca se guarda en disco.
-                        val isMissing = animes.any { it.url.startsWith("missing::") }
-                        if (completed && !isMissing && animes.isNotEmpty()) {
-                            newDiskCache[cacheKey] = animes.map { MediaFirePreferences.CachedAnime(it.title, it.url) }
-                        }
-                    }
-                }
-                null -> Unit
+            val cached = diskCache[cacheKey]?.takeIf { list -> list.all { toSAnime(entry, it).status == SAnime.COMPLETED } }
+            val items = cached ?: listAnimes(entry, link)
+            if (items == null) {
+                // Una carpeta caída nunca se guarda en disco.
+                results += missingAnime(entry)
+                return@forEach
             }
+
+            val animes = items.map { toSAnime(entry, it) }
+            results += animes
+            if (animes.isNotEmpty() && animes.all { it.status == SAnime.COMPLETED }) newDiskCache[cacheKey] = items
         }
 
         // Poda: solo quedan en disco las carpetas que siguen guardadas y completadas.
@@ -207,7 +305,10 @@ abstract class MediaFireSrc :
         val urlFilter = filters.firstInstanceOrNull<UrlFilter>()
         val nameFilter = filters.firstInstanceOrNull<NameFilter>()
         val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
-        val rawUrl = urlFilter?.state?.trim() ?: ""
+        // Al final de la URL se acepta ::mal, ::mal=ID, ::fs=Nombre y ::e / ::c / ::d.
+        val (urlText, urlFansub) = FansubUtils.splitManual(urlFilter?.state.orEmpty())
+        val suffixes = parseLineSuffixes(urlText)
+        val rawUrl = suffixes.body
 
         if (rawUrl.isNotBlank()) {
             val link = extractor.parseLink(rawUrl)
@@ -227,15 +328,20 @@ abstract class MediaFireSrc :
                     }
                 }
 
-            val entry = MediaFirePreferences.Entry(resolvedName, rawUrl, statusFilter?.state ?: SAnime.UNKNOWN)
-            MediaFirePreferences.addEntry(preferences, entry.name, entry.url, entry.status)
+            val manualStatus = suffixes.statusCode?.let { MediaFirePreferences.statusFromCode(it.toString()) }
+                ?: statusFilter?.manualStatus
+                ?: SAnime.UNKNOWN
+            // "Automático" busca en MyAnimeList, salvo que haya un estado escrito a mano o falte el Client ID.
+            val autoMal = MalRef.Auto.takeIf { suffixes.statusCode == null && statusFilter?.isAuto == true && malClient.isConfigured }
+            val fansub = filters.firstInstanceOrNull<FansubFilter>()?.state?.replace(":", "")?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: urlFansub?.ifBlank { null }
+            val entry = MediaFirePreferences.Entry(resolvedName, rawUrl, manualStatus, suffixes.mal ?: autoMal, fansub)
+            MediaFirePreferences.addEntry(preferences, entry)
             cachedAnimes = null
 
             val result = withContext(Dispatchers.IO) {
-                when (link) {
-                    is MediaFireLink.File -> listOf(buildSingleFileAnime(entry))
-                    is MediaFireLink.Folder -> buildFolderAnime(entry, link.key)
-                }
+                listAnimes(entry, link)?.onEach { preloadMal(entry, it) }?.map { toSAnime(entry, it) } ?: listOf(missingAnime(entry))
             }
             return AnimesPage(result, false)
         }
@@ -244,16 +350,30 @@ abstract class MediaFireSrc :
         val results = if (query.isBlank()) {
             all.animes
         } else {
-            all.animes.filter { it.title.contains(query, ignoreCase = true) }
+            val id = parseEntryId(query)
+            val entries = MediaFirePreferences.getEntries(preferences).associateBy { linkKey(it.url) }
+            all.animes.filter { anime ->
+                val animeId = animeId(anime.url)
+                val rootKey = MediaFirePreferences.animeRoot(preferences, animeId).orEmpty()
+                // Título, nombre propio, nombre guardado del enlace, nombre en MediaFire o ID.
+                id == animeId || listOfNotNull(
+                    anime.title,
+                    MediaFirePreferences.animeName(preferences, animeId),
+                    entries[rootKey]?.name,
+                    preferences.getString(sourceNameKey(rootKey), null),
+                ).any { it.contains(query, ignoreCase = true) }
+            }
         }
         return AnimesPage(results, false)
     }
 
     override fun getFilterList() = AnimeFilterList(
         InfoFilter("Pega una URL de carpeta o archivo MediaFire para agregarlo"),
+        InfoFilter("Con \"Automático\" se busca en MyAnimeList (necesita el Client ID). Para un anime exacto agrega ::mal=ID al final de la URL"),
         SeparatorFilter(),
         UrlFilter(),
         NameFilter(),
+        FansubFilter(),
         StatusFilter(),
         SeparatorFilter(),
         InfoFilter("Deja los campos vacios para buscar por nombre"),
@@ -315,27 +435,48 @@ abstract class MediaFireSrc :
         episodes = if (fetchEpisodes) fetchEpisodes(anime) else episodes,
     )
 
-    // La descripción se reconstruye siempre para que el aviso de "Eliminar
-    // enlace" aparezca también en entradas guardadas antes de este campo.
-    // Los sub-items (ExpandedFile/ExpandedFolder) no tienen enlace propio,
-    // así que se devuelven sin tocar la descripción.
-    private fun applyDetails(anime: SAnime): SAnime = when (val ref = parseAnimeUrl(anime.url)) {
-        is AnimeUrlRef.Missing -> anime.apply {
-            // El nombre real (sin el prefijo "❌ ...") se recupera por URL.
-            val realName = MediaFirePreferences.findByUrl(preferences, ref.entryUrl)?.name ?: anime.title
-            description = "Esta carpeta fue eliminada o el link ya no es válido.\n\n" +
-                removeEntryHint(realName, ref.entryUrl)
+    // La descripción y el estado se reconstruyen siempre desde las preferencias,
+    // para reflejar cambios hechos en Ajustes. Aquí es donde se consulta MyAnimeList.
+    private suspend fun applyDetails(anime: SAnime): SAnime = withContext(Dispatchers.IO) {
+        val animeUrl = anime.url
+        val id = animeId(animeUrl)
+
+        if (parseAnimeUrl(animeUrl) is AnimeUrlRef.Missing) {
+            return@withContext anime.apply { description = "$missingText\n\n" + deleteHint(id) }
         }
-        is AnimeUrlRef.RootFile -> anime.apply {
-            description = removeEntryHint(anime.title, ref.entryUrl)
-            // El estado se lee siempre de las entradas guardadas para reflejar cambios hechos en Ajustes.
-            MediaFirePreferences.findByUrl(preferences, ref.entryUrl)?.let { status = it.status }
+
+        val rootKey = MediaFirePreferences.animeRoot(preferences, id) ?: when (val ref = parseAnimeUrl(animeUrl)) {
+            is AnimeUrlRef.RootFile -> linkKey(ref.entryUrl)
+            is AnimeUrlRef.RootFolder -> linkKey(ref.entryUrl)
+            is AnimeUrlRef.ExpandedFolder -> ref.key
+            else -> null
         }
-        is AnimeUrlRef.RootFolder -> anime.apply {
-            description = removeEntryHint(anime.title, ref.entryUrl)
-            MediaFirePreferences.findByUrl(preferences, ref.entryUrl)?.let { status = it.status }
+        // Sin saber de qué enlace viene, se deja como está.
+        val entry = MediaFirePreferences.getEntries(preferences).firstOrNull { linkKey(it.url) == rootKey }
+            ?: return@withContext anime
+        val name = MediaFirePreferences.animeName(preferences, id) ?: anime.title
+        val (ref, manualStatus) = infoFor(entry, animeUrl)
+
+        anime.apply {
+            // Se limpia lo que MAL haya puesto antes; si sigue habiendo MAL, se vuelve a aplicar.
+            title = name
+            genre = null
+            author = null
+            artist = fansubFor(entry, animeUrl)
+            status = manualStatus
+            ownCover(animeUrl)?.let { thumbnail_url = it }
+            description = plainDescription(entry, animeUrl)
+
+            if (ref != null) {
+                val resolution = malClient.resolve(ref, nestedSearchName(name, entry.name))
+                description = malResolutionDescription(resolution, ref, name, id, true)
+                (resolution as? MalResolution.Matched)?.mal?.let { mal ->
+                    applyMalMetadata(this, mal)
+                    title = mal.title
+                    status = resolveStatus(mal, manualStatus)
+                }
+            }
         }
-        else -> anime
     }
 
     // ── Episodios ─────────────────────────────────────────────────────────────
@@ -452,8 +593,7 @@ abstract class MediaFireSrc :
             dialogTitle = "Enlaces guardados"
             setDialogMessage(
                 "Una entrada por línea.\n\nEjemplo:\nNombre::URL de MediaFire\n\n" +
-                    "Para indicar el estado de emisión, agrega al final ::e (en emisión), " +
-                    "::c (completado) o ::d (desconocido).\n" +
+                    "Al final puedes agregar ::mal o ::mal=12345 (MyAnimeList), ::e, ::c o ::d (estado) y ::fs=Fansub.\n" +
                     "Ejemplo: Mi anime::https://www.mediafire.com/folder/abc123::c\n\n" +
                     "Las carpetas marcadas como completadas se leen una sola vez y se guardan; si una cambia " +
                     "o se elimina, usa \"Refrescar enlaces guardados\".\n\n" +
@@ -467,24 +607,61 @@ abstract class MediaFireSrc :
             }
         }.also(screen::addPreference)
 
+        lateinit var infoEditPref: EditTextPreference
+        infoEditPref = EditTextPreference(screen.context).apply {
+            key = MediaFirePreferences.PREF_INFO_INPUT_KEY
+            title = MAL_INFO_SETTING
+            summary = "Usa el ID del anime para elegir su ficha de MyAnimeList, su estado o su fansub"
+            dialogTitle = MAL_INFO_SETTING
+            setDialogMessage(
+                "Una línea por anime, con el ID que aparece en su descripción:\n\n" +
+                    "ID=a3f9c2b1::mal -- busca en MyAnimeList con su nombre\n" +
+                    "ID=a3f9c2b1::mal=12345 -- anime exacto\n" +
+                    "ID=a3f9c2b1::e o ::c -- estado manual, sin MyAnimeList\n" +
+                    "ID=a3f9c2b1::d -- quita la info\n" +
+                    "ID=a3f9c2b1::fs=Nombre -- fansub (::fs= vacío vuelve a detectarlo)",
+            )
+            setDefaultValue("")
+            setOnPreferenceChangeListener { _, newValue ->
+                var applied = 0
+                (newValue as String).lines().forEach { line ->
+                    val (rest, fansub) = FansubUtils.splitManual(line.trim())
+                    val id = parseEntryId(parseLineSuffixes(rest).body) ?: return@forEach
+                    val edits = parseInfoEdits(rest)
+                    if (edits.isNotEmpty()) MediaFirePreferences.saveInfoEdits(preferences, edits)
+                    if (fansub != null) MediaFirePreferences.setManualFansub(preferences, id, fansub)
+                    // ::d sin ::fs también quita el fansub escrito a mano.
+                    if (fansub == null && edits.any { it.override.isReset }) MediaFirePreferences.setManualFansub(preferences, id, null)
+                    if (fansub != null || edits.isNotEmpty()) applied++
+                }
+                val message = if (applied == 0) {
+                    "No encontré líneas válidas. Usa ID=...::mal, ID=...::c o ID=...::fs=Nombre"
+                } else {
+                    cachedAnimes = null
+                    "Info aplicada: $applied"
+                }
+                Toast.makeText(screen.context, message, Toast.LENGTH_LONG).show()
+                android.os.Handler(android.os.Looper.getMainLooper()).post { infoEditPref.text = "" }
+                true
+            }
+        }
+        screen.addPreference(infoEditPref)
+
         lateinit var removeEntryPref: EditTextPreference
         removeEntryPref = EditTextPreference(screen.context).apply {
             key = MediaFirePreferences.REMOVE_ENTRY_KEY
-            title = "Eliminar enlace"
-            summary = "Pega aquí el nombre o el link de MediaFire del enlace que quieres quitar"
-            dialogTitle = "Eliminar enlace"
+            title = REMOVE_ENTRY_SETTING
+            summary = "Pega aquí el ID (ID=...) que aparece en la descripción del anime"
+            dialogTitle = REMOVE_ENTRY_SETTING
             setDialogMessage(
-                "Pega el nombre o la URL de MediaFire de la entrada que quieres quitar (puedes copiarlos desde " +
-                    "la descripción de esa entrada en el catálogo).\n\n" +
-                    "Si el nombre pegado coincide con más de una entrada guardada, no se elimina ninguna " +
-                    "(usa la URL en ese caso, para no borrar la entrada equivocada).\n\n" +
-                    "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
+                "Pega el ID que aparece en la descripción del anime.\n\n" +
+                    "Si el anime viene de una carpeta con subcarpetas, se elimina el enlace completo.",
             )
             setDefaultValue("")
             setOnPreferenceChangeListener { _, newValue ->
                 val lineToRemove = (newValue as String).trim()
                 if (lineToRemove.isNotBlank()) {
-                    val updated = MediaFirePreferences.removeEntryByLine(preferences, lineToRemove)
+                    val updated = MediaFirePreferences.removeEntryByLine(preferences, lineToRemove, ::linkKey)
                     cachedAnimes = null
                     folderListPref.text = updated
 
@@ -497,6 +674,8 @@ abstract class MediaFireSrc :
             }
         }
         screen.addPreference(removeEntryPref)
+
+        screen.addMalClientIdPreference(preferences)
 
         screen.addPreference(
             actionPreference(
