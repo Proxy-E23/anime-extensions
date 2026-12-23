@@ -39,7 +39,7 @@ object GofilePreferences {
 
     fun animeName(prefs: SharedPreferences, id: String): String? = prefs.getString(ANIME_KEY_PREFIX + id, null)?.substringAfter("::")
 
-    private fun animeRoot(prefs: SharedPreferences, id: String): String? = prefs.getString(ANIME_KEY_PREFIX + id, null)?.substringBefore("::")
+    fun animeRoot(prefs: SharedPreferences, id: String): String? = prefs.getString(ANIME_KEY_PREFIX + id, null)?.substringBefore("::")
 
     // Fansub escrito a mano por ID. Vacío significa "usar el detectado", aunque la línea del enlace traiga uno.
     private const val FANSUB_KEY_PREFIX = "gofile_fansub_"

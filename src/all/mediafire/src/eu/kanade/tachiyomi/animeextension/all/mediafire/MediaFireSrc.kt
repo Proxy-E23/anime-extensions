@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.animeextension.all.mediafire
 import android.content.SharedPreferences
 import android.widget.Toast
 import androidx.preference.EditTextPreference
+import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import aniyomi.lib.covers.CoverKind
@@ -10,6 +11,7 @@ import aniyomi.lib.covers.CoverPalette
 import aniyomi.lib.covers.OwnCovers
 import aniyomi.lib.filenameutils.FansubUtils
 import aniyomi.lib.filenameutils.FilenameUtils
+import aniyomi.lib.malclient.HiddenIds
 import aniyomi.lib.malclient.MAL_INFO_SETTING
 import aniyomi.lib.malclient.MalClient
 import aniyomi.lib.malclient.MalClientIdStore
@@ -130,7 +132,7 @@ abstract class MediaFireSrc :
     }
 
     private fun plainDescription(entry: MediaFirePreferences.Entry, url: String): String = deleteHint(animeId(url)) +
-        if (isWholeLink(entry, url)) "" else "\n\nAl eliminarlo se quita el enlace completo."
+        if (isWholeLink(entry, url)) "" else "\n\nAl eliminarlo se oculta solo este anime."
 
     /** Portada propia: archivo suelto o carpeta. */
     private fun ownCover(url: String): String? {
@@ -159,6 +161,7 @@ abstract class MediaFireSrc :
         val mal = ref?.let { malClient.peek(it, nestedSearchName(item.title, entry.name)) }
         url = item.url
         title = mal?.title ?: item.title
+        preferences.edit().putString("mediafire_shown_${animeId(item.url)}", title).apply()
         thumbnail_url = mal?.picture ?: ownCover(item.url)
         artist = fansubFor(entry, item.url)
         status = resolveStatus(mal, manualStatus)
@@ -282,7 +285,7 @@ abstract class MediaFireSrc :
 
         // Poda: solo quedan en disco las carpetas que siguen guardadas y completadas.
         if (newDiskCache != diskCache) MediaFirePreferences.writeCompletedCache(preferences, newDiskCache)
-        return results
+        return results.filterNot(::isHidden)
     }
 
     override suspend fun getPopularAnime(page: Int): AnimesPage {
@@ -341,7 +344,7 @@ abstract class MediaFireSrc :
             cachedAnimes = null
 
             val result = withContext(Dispatchers.IO) {
-                listAnimes(entry, link)?.onEach { preloadMal(entry, it) }?.map { toSAnime(entry, it) } ?: listOf(missingAnime(entry))
+                listAnimes(entry, link)?.onEach { HiddenIds.unhide(preferences, animeId(it.url)) }?.onEach { preloadMal(entry, it) }?.map { toSAnime(entry, it) } ?: listOf(missingAnime(entry))
             }
             return AnimesPage(result, false)
         }
@@ -578,6 +581,21 @@ abstract class MediaFireSrc :
         }
     }
 
+    // Actualiza la lista de "Restaurar animes ocultos" mientras Ajustes está abierto.
+    private var refreshHidden: () -> Unit = {}
+
+    private fun isHidden(anime: SAnime): Boolean = HiddenIds.contains(preferences, animeId(anime.url))
+
+    /** Si el ID es de un anime dentro de un enlace, lo oculta en vez de borrar el enlace completo. */
+    private fun hideNested(input: String): Boolean {
+        val id = parseEntryId(input) ?: return false
+        val root = MediaFirePreferences.animeRoot(preferences, id) ?: return false
+        if (id in listOf(savedEntryId("folder::$root"), savedEntryId("file::$root"), savedEntryId("missing::$root"))) return false
+        HiddenIds.hide(preferences, id)
+        refreshHidden()
+        return true
+    }
+
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         SwitchPreferenceCompat(screen.context).apply {
             key = MediaFirePreferences.PREF_SHOW_FILENAME
@@ -655,12 +673,16 @@ abstract class MediaFireSrc :
             dialogTitle = REMOVE_ENTRY_SETTING
             setDialogMessage(
                 "Pega el ID que aparece en la descripción del anime.\n\n" +
-                    "Si el anime viene de una carpeta con subcarpetas, se elimina el enlace completo.",
+                    "Si el anime viene de una carpeta con subcarpetas, se oculta solo ese. Para quitar todo el enlace, borra su línea en Enlaces guardados.",
             )
             setDefaultValue("")
             setOnPreferenceChangeListener { _, newValue ->
                 val lineToRemove = (newValue as String).trim()
-                if (lineToRemove.isNotBlank()) {
+                if (hideNested(lineToRemove)) {
+                    cachedAnimes = null
+                    Toast.makeText(screen.context, "Anime oculto; el enlace se mantiene", Toast.LENGTH_LONG).show()
+                    android.os.Handler(android.os.Looper.getMainLooper()).post { removeEntryPref.text = "" }
+                } else if (lineToRemove.isNotBlank()) {
                     val updated = MediaFirePreferences.removeEntryByLine(preferences, lineToRemove, ::linkKey)
                     cachedAnimes = null
                     folderListPref.text = updated
@@ -674,6 +696,43 @@ abstract class MediaFireSrc :
             }
         }
         screen.addPreference(removeEntryPref)
+
+        val restorePref = MultiSelectListPreference(screen.context).apply {
+            key = "mediafire_restore_hidden"
+            title = "Restaurar animes ocultos"
+            dialogTitle = "Marca los que quieres mostrar"
+            setDefaultValue(emptySet<String>())
+        }
+
+        fun fillHidden() {
+            val hidden = HiddenIds.all(preferences)
+                .map { id ->
+                    val name = preferences.getString("mediafire_shown_$id", null)
+                        ?: MediaFirePreferences.animeName(preferences, id)
+                        ?: "Sin nombre"
+                    id to "$name  ($id)"
+                }
+                .sortedBy { it.second.lowercase() }
+            restorePref.entries = hidden.map { it.second }.toTypedArray()
+            restorePref.entryValues = hidden.map { it.first }.toTypedArray()
+            restorePref.values = emptySet()
+            restorePref.isEnabled = hidden.isNotEmpty()
+            restorePref.summary = if (hidden.isEmpty()) "No hay animes ocultos" else "Ocultos: ${hidden.size}"
+        }
+
+        restorePref.setOnPreferenceChangeListener { _, newValue ->
+            val selected = (newValue as Set<*>).filterIsInstance<String>()
+            selected.forEach { HiddenIds.unhide(preferences, it) }
+            if (selected.isNotEmpty()) {
+                cachedAnimes = null
+                Toast.makeText(screen.context, "Restaurados: ${selected.size}", Toast.LENGTH_LONG).show()
+                android.os.Handler(android.os.Looper.getMainLooper()).post { fillHidden() }
+            }
+            false
+        }
+        refreshHidden = ::fillHidden
+        fillHidden()
+        screen.addPreference(restorePref)
 
         screen.addMalClientIdPreference(preferences)
 
