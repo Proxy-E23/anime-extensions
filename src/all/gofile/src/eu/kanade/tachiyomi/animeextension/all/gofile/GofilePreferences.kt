@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.animeextension.all.gofile
 
 import android.content.SharedPreferences
+import aniyomi.lib.filenameutils.FansubUtils
 import aniyomi.lib.gofileextractor.GofileLinkParser
 import aniyomi.lib.malclient.InfoEdit
 import aniyomi.lib.malclient.InfoOverride
@@ -21,7 +22,7 @@ import org.json.JSONObject
 object GofilePreferences {
 
     /** [status] usa los valores de SAnime (UNKNOWN, ONGOING, COMPLETED). */
-    data class Entry(val name: String, val url: String, val status: Int, val mal: MalRef? = null)
+    data class Entry(val name: String, val url: String, val status: Int, val mal: MalRef? = null, val fansub: String? = null)
 
     const val PREF_KEY = "gofile_link_list"
     const val REMOVE_ENTRY_KEY = "gofile_remove_entry"
@@ -39,6 +40,24 @@ object GofilePreferences {
     fun animeName(prefs: SharedPreferences, id: String): String? = prefs.getString(ANIME_KEY_PREFIX + id, null)?.substringAfter("::")
 
     private fun animeRoot(prefs: SharedPreferences, id: String): String? = prefs.getString(ANIME_KEY_PREFIX + id, null)?.substringBefore("::")
+
+    // Fansub escrito a mano por ID. Vacío significa "usar el detectado", aunque la línea del enlace traiga uno.
+    private const val FANSUB_KEY_PREFIX = "gofile_fansub_"
+    private const val FANSUB_AUTO_KEY_PREFIX = "gofile_fansub_auto_"
+
+    fun manualFansub(prefs: SharedPreferences, id: String): String? = prefs.getString(FANSUB_KEY_PREFIX + id, null)
+
+    fun setManualFansub(prefs: SharedPreferences, id: String, fansub: String?) {
+        val key = FANSUB_KEY_PREFIX + id
+        prefs.edit().apply { if (fansub == null) remove(key) else putString(key, fansub) }.apply()
+    }
+
+    fun detectedFansub(prefs: SharedPreferences, id: String): String? = prefs.getString(FANSUB_AUTO_KEY_PREFIX + id, null)
+
+    fun rememberFansub(prefs: SharedPreferences, id: String, fansub: String?) {
+        if (detectedFansub(prefs, id) == fansub) return
+        prefs.edit().putString(FANSUB_AUTO_KEY_PREFIX + id, fansub).apply()
+    }
 
     fun getInfoOverride(prefs: SharedPreferences, id: String): InfoOverride? = parseInfoList(prefs.getString(PREF_INFO_KEY, "").orEmpty())[entryIdKey(id)]
 
@@ -70,18 +89,20 @@ object GofilePreferences {
         val name = line.substring(0, idx).trim()
         val rest = line.substring(idx + 2).trim()
 
-        val suffixes = parseLineSuffixes(rest)
+        val (withoutFansub, fansub) = FansubUtils.splitManual(rest)
+        val suffixes = parseLineSuffixes(withoutFansub)
         val url = suffixes.body
         val status = suffixes.statusCode?.let { statusFromCode(it.toString()) } ?: SAnime.UNKNOWN
 
         if (name.isBlank() || url.isBlank()) return null
-        return Entry(name, url, status, suffixes.mal)
+        return Entry(name, url, status, suffixes.mal, fansub?.ifBlank { null })
     }
 
     private fun formatLine(entry: Entry): String = buildString {
         append(entry.name).append("::").append(entry.url)
         statusToCode(entry.status)?.let { append("::").append(it) }
         entry.mal?.let { append(it.toSuffix()) }
+        entry.fansub?.let { append("::fs=").append(it) }
     }
 
     fun getEntries(prefs: SharedPreferences): List<Entry> {
@@ -143,17 +164,17 @@ object GofilePreferences {
     // emisión NO se guarda: se calcula al leer, para que los cambios en Ajustes
     // se apliquen sin recargar. La lista de episodios nunca se cachea: se lee en vivo.
 
-    data class CachedAnime(val title: String, val url: String)
+    data class CachedAnime(val title: String, val url: String, val fansub: String? = null)
 
-    private const val CACHE_PUBLIC_KEY = "cache_public_completed"
+    private const val CACHE_PUBLIC_KEY = "cache_public_completed_v2"
 
     private fun encodeAnimes(list: List<CachedAnime>): JSONArray = JSONArray().also { arr ->
-        list.forEach { a -> arr.put(JSONObject().put("t", a.title).put("u", a.url)) }
+        list.forEach { a -> arr.put(JSONObject().put("t", a.title).put("u", a.url).put("f", a.fansub)) }
     }
 
     private fun decodeAnimes(arr: JSONArray): List<CachedAnime> = (0 until arr.length()).map { i ->
         val o = arr.getJSONObject(i)
-        CachedAnime(title = o.getString("t"), url = o.getString("u"))
+        CachedAnime(o.getString("t"), o.getString("u"), o.optString("f").ifEmpty { null })
     }
 
     /** Caché de enlaces marcados como completados. Clave: "<id>::<nombre guardado>". */

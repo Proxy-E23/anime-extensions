@@ -25,6 +25,8 @@ class StatusFilter :
         }
 }
 
+class FansubFilter : AnimeFilter.Text("Fansub (opcional)", "")
+
 class SeparatorFilter : AnimeFilter.Separator()
 
 class InfoFilter(info: String) : AnimeFilter.Header(info)

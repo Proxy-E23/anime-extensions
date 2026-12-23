@@ -5,6 +5,7 @@ import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
+import aniyomi.lib.filenameutils.FansubUtils
 import aniyomi.lib.filenameutils.FilenameUtils
 import aniyomi.lib.gofileextractor.GofileContent
 import aniyomi.lib.gofileextractor.GofileExtractor
@@ -99,6 +100,13 @@ abstract class GofileSrc :
         return override.resolveMal(lineMal) to status
     }
 
+    /** El fansub escrito por ID manda sobre el de la línea del enlace, y este sobre el detectado. */
+    private fun fansubFor(entry: GofilePreferences.Entry?, url: String): String? {
+        val id = animeId(url)
+        val manual = GofilePreferences.manualFansub(preferences, id) ?: entry?.fansub
+        return manual?.ifBlank { null } ?: GofilePreferences.detectedFansub(preferences, id)
+    }
+
     private fun plainDescription(url: String): String = deleteHint(animeId(url)) +
         if (url.startsWith("share::")) "" else "\n\nAl eliminarlo se quita el enlace completo."
 
@@ -108,6 +116,8 @@ abstract class GofileSrc :
         val mal = ref?.let { malClient.peek(it, item.title) }
         GofilePreferences.rememberAnime(preferences, animeId(item.url), rootIdFromAnimeUrl(item.url), item.title)
         url = item.url
+        GofilePreferences.rememberFansub(preferences, animeId(item.url), item.fansub)
+        artist = fansubFor(entry, item.url)
         title = mal?.title ?: item.title
         thumbnail_url = mal?.picture
         status = resolveStatus(mal, manualStatus)
@@ -149,13 +159,21 @@ abstract class GofileSrc :
         if (subFolders.isEmpty()) {
             if (videoFiles.isNotEmpty()) {
                 val displayTitle = if (parentTitle.isBlank()) folderName else "$parentTitle - $folderName"
-                results += GofilePreferences.CachedAnime(displayTitle, folderUrl(rootId, content.root.id, depth))
+                results += GofilePreferences.CachedAnime(
+                    displayTitle,
+                    folderUrl(rootId, content.root.id, depth),
+                    FansubUtils.detect(videoFiles.map { it.name }),
+                )
             }
         } else {
             videoFiles.forEach { file ->
                 val baseName = file.name.substringBeforeLast('.')
                 val displayTitle = if (parentTitle.isBlank()) baseName else "$parentTitle - $baseName"
-                results += GofilePreferences.CachedAnime(displayTitle, singleUrl(rootId, content.root.id, file))
+                results += GofilePreferences.CachedAnime(
+                    displayTitle,
+                    singleUrl(rootId, content.root.id, file),
+                    FansubUtils.detect(listOf(file.name)),
+                )
             }
 
             subFolders.forEach { sub ->
@@ -171,7 +189,7 @@ abstract class GofileSrc :
     /** Animes (título propio y URL) que salen de un enlace. */
     private fun listAnimes(entry: GofilePreferences.Entry, id: String, content: GofileContent): List<GofilePreferences.CachedAnime> = when {
         content.root.isFolder -> expandFolder(id, content, folderName = entry.name, parentTitle = "")
-        content.root.isVideo -> listOf(GofilePreferences.CachedAnime(entry.name, "share::$id"))
+        content.root.isVideo -> listOf(GofilePreferences.CachedAnime(entry.name, "share::$id", FansubUtils.detect(listOf(content.root.name))))
         else -> emptyList()
     }
 
@@ -231,7 +249,8 @@ abstract class GofileSrc :
         val nameFilter = filters.firstInstanceOrNull<NameFilter>()
         val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
         // Al final de la URL se acepta ::mal o ::mal=ID (y, si se quiere, ::e / ::c / ::d).
-        val suffixes = parseLineSuffixes(urlFilter?.state.orEmpty())
+        val (urlText, urlFansub) = FansubUtils.splitManual(urlFilter?.state.orEmpty())
+        val suffixes = parseLineSuffixes(urlText)
         val rawUrl = suffixes.body
 
         if (rawUrl.isNotBlank()) {
@@ -255,7 +274,10 @@ abstract class GofileSrc :
                 ?: SAnime.UNKNOWN
             // "Automático" busca en MyAnimeList, salvo que haya un estado escrito a mano o falte el Client ID.
             val autoMal = MalRef.Auto.takeIf { suffixes.statusCode == null && statusFilter?.isAuto == true && malClient.isConfigured }
-            val entry = GofilePreferences.Entry(resolvedName, shareUrl(link.id), manualStatus, suffixes.mal ?: autoMal)
+            val fansub = filters.firstInstanceOrNull<FansubFilter>()?.state?.replace(":", "")?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: urlFansub?.ifBlank { null }
+            val entry = GofilePreferences.Entry(resolvedName, shareUrl(link.id), manualStatus, suffixes.mal ?: autoMal, fansub)
 
             // Se arman los animes antes de guardar: si no hay videos, no se guarda nada.
             val items = listAnimes(entry, link.id, content)
@@ -289,6 +311,7 @@ abstract class GofileSrc :
         SeparatorFilter(),
         UrlFilter(),
         NameFilter(),
+        FansubFilter(),
         StatusFilter(),
         SeparatorFilter(),
         InfoFilter("Deja la URL vacía para buscar por nombre"),
@@ -329,6 +352,7 @@ abstract class GofileSrc :
             title = name
             genre = null
             author = null
+            artist = fansubFor(entry, animeUrl)
             status = manualStatus
             description = plainDescription(animeUrl)
 
@@ -496,7 +520,7 @@ abstract class GofileSrc :
             dialogTitle = "Enlaces guardados"
             setDialogMessage(
                 "Una entrada por línea.\n\nEjemplo:\nNombre::URL de Gofile\n\n" +
-                    "Al final puedes agregar ::mal o ::mal=12345 (MyAnimeList) y ::e, ::c o ::d (estado).\n" +
+                    "Al final puedes agregar ::mal o ::mal=12345 (MyAnimeList), ::e, ::c o ::d (estado) y ::fs=Fansub.\n" +
                     "Ejemplo: Mi anime::https://gofile.io/d/abc123::mal\n\n" +
                     "Para eliminar una entrada, borra la línea completa.\n\n" +
                     "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
@@ -512,24 +536,34 @@ abstract class GofileSrc :
         infoEditPref = EditTextPreference(screen.context).apply {
             key = GofilePreferences.PREF_INFO_INPUT_KEY
             title = MAL_INFO_SETTING
-            summary = "Usa el ID del anime para elegir su ficha de MyAnimeList o su estado"
+            summary = "Usa el ID del anime para elegir su ficha de MyAnimeList, su estado o su fansub"
             dialogTitle = MAL_INFO_SETTING
             setDialogMessage(
                 "Una línea por anime, con el ID que aparece en su descripción:\n\n" +
                     "ID=a3f9c2b1::mal -- busca en MyAnimeList con su nombre\n" +
                     "ID=a3f9c2b1::mal=12345 -- anime exacto\n" +
                     "ID=a3f9c2b1::e o ::c -- estado manual, sin MyAnimeList\n" +
-                    "ID=a3f9c2b1::d -- quita la info",
+                    "ID=a3f9c2b1::d -- quita la info\n" +
+                    "ID=a3f9c2b1::fs=Nombre -- fansub (::fs= vacío vuelve a detectarlo)",
             )
             setDefaultValue("")
             setOnPreferenceChangeListener { _, newValue ->
-                val edits = parseInfoEdits(newValue as String).filter { parseEntryId(it.name) != null }
-                val message = if (edits.isEmpty()) {
-                    "No encontré líneas válidas. Usa ID=...::mal, ID=...::mal=12345 o ID=...::c"
+                var applied = 0
+                (newValue as String).lines().forEach { line ->
+                    val (rest, fansub) = FansubUtils.splitManual(line.trim())
+                    val id = parseEntryId(parseLineSuffixes(rest).body) ?: return@forEach
+                    val edits = parseInfoEdits(rest)
+                    if (edits.isNotEmpty()) GofilePreferences.saveInfoEdits(preferences, edits)
+                    if (fansub != null) GofilePreferences.setManualFansub(preferences, id, fansub)
+                    // ::d sin ::fs también quita el fansub escrito a mano.
+                    if (fansub == null && edits.any { it.override.isReset }) GofilePreferences.setManualFansub(preferences, id, null)
+                    if (fansub != null || edits.isNotEmpty()) applied++
+                }
+                val message = if (applied == 0) {
+                    "No encontré líneas válidas. Usa ID=...::mal, ID=...::c o ID=...::fs=Nombre"
                 } else {
-                    GofilePreferences.saveInfoEdits(preferences, edits)
                     cachedAnimes = null
-                    "Info aplicada: ${edits.size}"
+                    "Info aplicada: $applied"
                 }
                 Toast.makeText(screen.context, message, Toast.LENGTH_LONG).show()
                 android.os.Handler(android.os.Looper.getMainLooper()).post { infoEditPref.text = "" }
