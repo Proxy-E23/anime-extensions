@@ -5,6 +5,9 @@ import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
+import aniyomi.lib.covers.CoverKind
+import aniyomi.lib.covers.CoverPalette
+import aniyomi.lib.covers.OwnCovers
 import aniyomi.lib.filenameutils.FansubUtils
 import aniyomi.lib.filenameutils.FilenameUtils
 import aniyomi.lib.gofileextractor.GofileContent
@@ -20,6 +23,7 @@ import aniyomi.lib.malclient.addMalClientIdPreference
 import aniyomi.lib.malclient.applyMalMetadata
 import aniyomi.lib.malclient.deleteHint
 import aniyomi.lib.malclient.malResolutionDescription
+import aniyomi.lib.malclient.nestedSearchName
 import aniyomi.lib.malclient.parseEntryId
 import aniyomi.lib.malclient.parseInfoEdits
 import aniyomi.lib.malclient.parseLineSuffixes
@@ -110,16 +114,35 @@ abstract class GofileSrc :
     private fun plainDescription(url: String): String = deleteHint(animeId(url)) +
         if (url.startsWith("share::")) "" else "\n\nAl eliminarlo se quita el enlace completo."
 
+    // Nombre real del enlace en Gofile y si es un archivo suelto (la URL interna "share::" no lo dice).
+    private fun sourceNameKey(rootId: String) = "gofile_source_name_$rootId"
+
+    private fun fileLinkKey(rootId: String) = "gofile_file_link_$rootId"
+
+    private fun ownCover(url: String): String? {
+        val isFile = url.startsWith("single::") ||
+            (url.startsWith("share::") && preferences.getBoolean(fileLinkKey(rootIdFromAnimeUrl(url)), false))
+        return OwnCovers.url(if (isFile) CoverKind.FILE else CoverKind.FOLDER, CoverPalette.GOFILE)
+    }
+
+    private fun searchName(entry: GofilePreferences.Entry?, name: String): String = entry?.let { nestedSearchName(name, it.name) } ?: name
+
+    /** Consulta MyAnimeList al agregar un enlace, para que el catálogo ya muestre portada, título y estado. */
+    private fun preloadMal(entry: GofilePreferences.Entry, item: GofilePreferences.CachedAnime) {
+        val ref = infoFor(entry, item.url).first ?: return
+        malClient.resolve(ref, searchName(entry, item.title))
+    }
+
     /** Portada, título y estado salen de la caché de MAL, sin pedir nada a la red. */
     private fun toSAnime(entry: GofilePreferences.Entry, item: GofilePreferences.CachedAnime): SAnime = SAnime.create().apply {
         val (ref, manualStatus) = infoFor(entry, item.url)
-        val mal = ref?.let { malClient.peek(it, item.title) }
+        val mal = ref?.let { malClient.peek(it, searchName(entry, item.title)) }
         GofilePreferences.rememberAnime(preferences, animeId(item.url), rootIdFromAnimeUrl(item.url), item.title)
         url = item.url
         GofilePreferences.rememberFansub(preferences, animeId(item.url), item.fansub)
         artist = fansubFor(entry, item.url)
         title = mal?.title ?: item.title
-        thumbnail_url = mal?.picture
+        thumbnail_url = mal?.picture ?: ownCover(item.url)
         status = resolveStatus(mal, manualStatus)
         description = plainDescription(item.url)
     }
@@ -187,10 +210,16 @@ abstract class GofileSrc :
     }
 
     /** Animes (título propio y URL) que salen de un enlace. */
-    private fun listAnimes(entry: GofilePreferences.Entry, id: String, content: GofileContent): List<GofilePreferences.CachedAnime> = when {
-        content.root.isFolder -> expandFolder(id, content, folderName = entry.name, parentTitle = "")
-        content.root.isVideo -> listOf(GofilePreferences.CachedAnime(entry.name, "share::$id", FansubUtils.detect(listOf(content.root.name))))
-        else -> emptyList()
+    private fun listAnimes(entry: GofilePreferences.Entry, id: String, content: GofileContent): List<GofilePreferences.CachedAnime> {
+        preferences.edit()
+            .putString(sourceNameKey(id), content.root.name)
+            .putBoolean(fileLinkKey(id), !content.root.isFolder)
+            .apply()
+        return when {
+            content.root.isFolder -> expandFolder(id, content, folderName = entry.name, parentTitle = "")
+            content.root.isVideo -> listOf(GofilePreferences.CachedAnime(entry.name, "share::$id", FansubUtils.detect(listOf(content.root.name))))
+            else -> emptyList()
+        }
     }
 
     // ── Catálogo ──────────────────────────────────────────────────────────────
@@ -288,6 +317,7 @@ abstract class GofileSrc :
             GofilePreferences.addEntry(preferences, entry)
             cachedAnimes = null
 
+            withContext(Dispatchers.IO) { items.forEach { preloadMal(entry, it) } }
             return AnimesPage(items.map { toSAnime(entry, it) }, false)
         }
 
@@ -296,10 +326,16 @@ abstract class GofileSrc :
             all.animes
         } else {
             val id = parseEntryId(query)
-            all.animes.filter {
-                it.title.contains(query, ignoreCase = true) ||
-                    GofilePreferences.animeName(preferences, animeId(it.url))?.contains(query, ignoreCase = true) == true ||
-                    id == animeId(it.url)
+            all.animes.filter { anime ->
+                val animeId = animeId(anime.url)
+                val rootId = rootIdFromAnimeUrl(anime.url)
+                // Título, nombre propio, nombre guardado del enlace, nombre en Gofile o ID.
+                id == animeId || listOfNotNull(
+                    anime.title,
+                    GofilePreferences.animeName(preferences, animeId),
+                    GofilePreferences.findById(preferences, rootId)?.name,
+                    preferences.getString(sourceNameKey(rootId), null),
+                ).any { it.contains(query, ignoreCase = true) }
             }
         }
         return AnimesPage(results, false)
@@ -354,10 +390,11 @@ abstract class GofileSrc :
             author = null
             artist = fansubFor(entry, animeUrl)
             status = manualStatus
+            ownCover(animeUrl)?.let { thumbnail_url = it }
             description = plainDescription(animeUrl)
 
             if (ref != null) {
-                val resolution = malClient.resolve(ref, name)
+                val resolution = malClient.resolve(ref, searchName(entry, name))
                 description = malResolutionDescription(resolution, ref, name, id, true)
                 (resolution as? MalResolution.Matched)?.mal?.let { mal ->
                     applyMalMetadata(this, mal)
