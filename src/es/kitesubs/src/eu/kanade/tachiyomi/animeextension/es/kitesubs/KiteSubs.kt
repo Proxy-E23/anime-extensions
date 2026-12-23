@@ -267,6 +267,15 @@ abstract class KiteSubs :
             .joinToString(", ")
         val technicalWithHosts = if (uploadedTo.isBlank()) technical else technical + "Subido a: $uploadedTo"
 
+        // El fansub que indica la ficha se muestra también como artista.
+        artist = document.select(".version-tech-item")
+            .filter { it.selectFirst("span")?.text()?.contains("fansub", ignoreCase = true) == true }
+            .mapNotNull { it.selectFirst("strong")?.text()?.trim() }
+            .filter { it.isNotBlank() && !it.equals("N/A", ignoreCase = true) }
+            .distinct()
+            .joinToString(", ")
+            .ifBlank { null }
+
         description = listOf(synopsis, technicalWithHosts.joinToString("\n")).filter { it.isNotBlank() }.joinToString("\n\n")
 
         // Etiquetas de la cabecera: origen (TV/Blu-Ray/Web), tipo y enfoque del subtítulo.
