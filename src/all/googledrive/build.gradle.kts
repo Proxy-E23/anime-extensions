@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "Google Drive"
-    versionCode = 41
+    versionCode = 42
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
@@ -23,4 +23,5 @@ dependencies {
     implementation(project(":lib:filenameutils"))
     implementation(project(":lib:malclient"))
     implementation(project(":lib:covers"))
+    implementation(project(":lib:mp4fixproxy"))
 }

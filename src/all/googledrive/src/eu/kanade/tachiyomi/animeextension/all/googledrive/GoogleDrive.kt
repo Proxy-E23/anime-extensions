@@ -37,6 +37,9 @@ import aniyomi.lib.malclient.parseLineSuffixes
 import aniyomi.lib.malclient.resolveMal
 import aniyomi.lib.malclient.resolveStatus
 import aniyomi.lib.malclient.savedEntryId
+import aniyomi.lib.mp4fixproxy.Mp4FixProxy
+import aniyomi.lib.mp4fixproxy.addMp4FixPreference
+import aniyomi.lib.mp4fixproxy.isMp4FixEnabled
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -791,7 +794,17 @@ abstract class GoogleDrive :
     // ============================== Hosters ===============================
 
     override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = withContext(Dispatchers.IO) {
-        GoogleDriveExtractor(client, headers).videosFromUrl(episode.url.substringAfter("?id=")).toHosterList()
+        GoogleDriveExtractor(client, headers).videosFromUrl(episode.url.substringAfter("?id="))
+            .map { video ->
+                // MP4 mal intercalado: se sirve reordenado desde el servidor local
+                val local = if (preferences.isMp4FixEnabled) {
+                    Mp4FixProxy.register(client, video.videoUrl, video.headers ?: headers)
+                } else {
+                    null
+                }
+                if (local == null) video else video.copy(videoUrl = local, videoTitle = "Reordenado - ${video.videoTitle}")
+            }
+            .toHosterList()
     }
 
     // ============================= Utilities ==============================
@@ -927,6 +940,16 @@ abstract class GoogleDrive :
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        SwitchPreferenceCompat(screen.context).apply {
+            key = GoogleDrivePreferences.PREF_SHOW_FILENAME
+            title = "Mostrar nombre del archivo"
+            summary = "Activado: muestra el nombre real del archivo.\nDesactivado: muestra \"Episodio 1\", \"Episodio 2\"…"
+            setDefaultValue(false)
+            setOnPreferenceChangeListener { _, newValue ->
+                preferences.edit().putBoolean(key, newValue as Boolean).commit()
+            }
+        }.also(screen::addPreference)
+
         // Fila informativa: es un interruptor que nunca se queda encendido (ver actionPreference).
         // Al pulsarla solo vuelve a calcular el texto.
         SwitchPreferenceCompat(screen.context).apply {
@@ -968,6 +991,21 @@ abstract class GoogleDrive :
                 GoogleDrivePreferences.setAccountEmail(preferences, null)
                 cachedAnimes = null
                 refreshSessionSummary()
+            },
+        )
+
+        screen.addPreference(
+            actionPreference(
+                screen = screen,
+                prefKey = "refresh_saved_links",
+                prefTitle = "Recargar enlaces guardados",
+                prefSummary = "Las entradas en emisión o desconocidas se leen al abrir Anikku; las completadas " +
+                    "se guardan. Esto fuerza una nueva lectura de todas, completadas incluidas.",
+                toastText = "Los enlaces se actualizarán al abrir el catálogo",
+            ) {
+                GoogleDrivePreferences.clearCompletedCache(preferences)
+                cachedAnimes = null
+                detailsCache.clear()
             },
         )
 
@@ -1106,29 +1144,6 @@ abstract class GoogleDrive :
 
         screen.addMalClientIdPreference(preferences)
 
-        screen.addPreference(
-            actionPreference(
-                screen = screen,
-                prefKey = "refresh_saved_links",
-                prefTitle = "Recargar enlaces guardados",
-                prefSummary = "Las entradas en emisión o desconocidas se leen al abrir Anikku; las completadas " +
-                    "se guardan. Esto fuerza una nueva lectura de todas, completadas incluidas.",
-                toastText = "Los enlaces se actualizarán al abrir el catálogo",
-            ) {
-                GoogleDrivePreferences.clearCompletedCache(preferences)
-                cachedAnimes = null
-                detailsCache.clear()
-            },
-        )
-
-        SwitchPreferenceCompat(screen.context).apply {
-            key = GoogleDrivePreferences.PREF_SHOW_FILENAME
-            title = "Mostrar nombre del archivo"
-            summary = "Activado: muestra el nombre real del archivo.\nDesactivado: muestra \"Episodio 1\", \"Episodio 2\"…"
-            setDefaultValue(false)
-            setOnPreferenceChangeListener { _, newValue ->
-                preferences.edit().putBoolean(key, newValue as Boolean).commit()
-            }
-        }.also(screen::addPreference)
+        screen.addMp4FixPreference()
     }
 }
