@@ -54,7 +54,7 @@ object AnimeAv1Filters {
     }
 
     val FILTER_LIST get() = AnimeFilterList(
-        AnimeFilter.Header("La busqueda por texto ignora el filtro"),
+        AnimeFilter.Header("La búsqueda por texto ignora el filtro"),
         TypesFilter(),
         GenresFilter(),
         StateFilter(),

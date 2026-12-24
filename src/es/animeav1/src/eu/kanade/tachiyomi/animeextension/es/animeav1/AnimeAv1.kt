@@ -3,18 +3,11 @@ package eu.kanade.tachiyomi.animeextension.es.animeav1
 import android.content.SharedPreferences
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
-import aniyomi.lib.doodextractor.DoodExtractor
+import aniyomi.lib.hlsdash.HlsDashServer
 import aniyomi.lib.megaextractor.MegaExtractor
 import aniyomi.lib.megaextractor.MegaLink
 import aniyomi.lib.mp4uploadextractor.Mp4uploadExtractor
-import aniyomi.lib.pixeldrainextractor.PixelDrainExtractor
-import aniyomi.lib.playlistutils.PlaylistUtils
-import aniyomi.lib.streamtapeextractor.StreamTapeExtractor
-import aniyomi.lib.streamwishextractor.StreamWishExtractor
-import aniyomi.lib.universalextractor.UniversalExtractor
-import aniyomi.lib.vidhideextractor.VidHideExtractor
 import aniyomi.lib.voeextractor.VoeExtractor
-import aniyomi.lib.youruploadextractor.YourUploadExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -60,31 +53,16 @@ abstract class AnimeAv1 :
 
         private const val PREF_LANG_KEY = "preferred_language"
         private const val PREF_LANG_DEFAULT = "SUB"
-        private val PREF_LANG_ENTRIES = arrayOf("SUB only", "All", "DUB only")
+        private val PREF_LANG_ENTRIES = arrayOf("Solo SUB", "Todos", "Solo DUB")
         private val PREF_LANG_VALUES = arrayOf("SUB", "", "DUB")
 
         private const val PREF_SERVER_KEY = "preferred_server"
-        private const val PREF_SERVER_DEFAULT = "PixelDrain"
-        private val SERVER_LIST = arrayOf(
-            "PixelDrain",
-            "UPNShare",
-            "Mega",
-            "Transfer.it",
-            "HLS",
-            "StreamWish",
-            "Voe",
-            "YourUpload",
-            "DoodStream",
-            "FileLions",
-            "VidHide",
-            "StreamTape",
-        )
+        private const val PREF_SERVER_DEFAULT = "HLS"
+
+        // El orden de la lista es el orden en que se prueban, despues del servidor preferido.
+        private val SERVER_LIST = arrayOf("HLS", "Transfer.it", "MP4Upload", "Mega", "Voe", "UPNShare")
 
         private val MEGA_HOSTS = listOf("mega.nz", "mega.co.nz", "transfer.it")
-
-        // Orden en que se prueban los servidores de confianza. El resto va despues, en el orden del
-        // sitio, y HLS siempre al final.
-        private val SERVER_PRIORITY = listOf("transfer", "mega", "mp4upload", "voe")
 
         // Fechas de episodios: se guardan para que no cambien entre actualizaciones.
         private const val PREF_EPISODE_DATES_PREFIX = "episode_dates_"
@@ -253,22 +231,20 @@ abstract class AnimeAv1 :
         val dubServers = servers("DUB", DUB_REGEX)
         val subServers = servers("SUB", SUB_REGEX)
 
-        return (dubServers + subServers).distinctBy { it.first to it.third }.map { (url, server, type) ->
+        return (dubServers + subServers).distinctBy { it.first to it.third }.mapNotNull { (url, server, type) ->
             val matched = findServer(url.toHttpUrlOrNull()?.host.orEmpty().lowercase(Locale.ROOT))
                 ?: findServer(server.lowercase(Locale.ROOT))
+                ?: return@mapNotNull null
             val name = when (matched) {
                 "uns" -> "UPNShare"
                 "transfer" -> "Transfer.it"
                 "player.zilla" -> "HLS"
                 else -> SERVER_LIST.firstOrNull { it.equals(matched, true) } ?: server
             }
-            val downloadRank = matched?.let { SERVER_PRIORITY.indexOf(it) }
-                ?.takeIf { it >= 0 }
-                ?: Int.MAX_VALUE
             Hoster(
                 hosterUrl = url,
                 hosterName = "$type $name",
-                internalData = HosterData(server, type, downloadRank).toJsonString(),
+                internalData = HosterData(server, type).toJsonString(),
             )
         }
     }
@@ -289,31 +265,20 @@ abstract class AnimeAv1 :
         }
         return visible.sortedWith(
             compareByDescending<Hoster> { it.hosterName.contains(language, true) }
-                .thenBy { runCatching { it.internalData.parseAs<HosterData>().downloadRank }.getOrDefault(Int.MAX_VALUE) }
-                .thenByDescending { it.hosterName.contains(server, true) }
-                // HLS al final: FFmpeg falla al saltar a cualquier segmento que no sea el primero,
-                // asi que no sirve para reanudar. Solo sube si es el servidor preferido.
-                .thenBy { it.hosterName.endsWith(" HLS") },
+                .thenByDescending { it.hosterName.endsWith(" $server", true) }
+                .thenBy { hoster -> SERVER_LIST.indexOfFirst { hoster.hosterName.endsWith(" $it", true) } },
         )
     }
 
     @Serializable
-    private class HosterData(val server: String, val language: String, val downloadRank: Int = Int.MAX_VALUE)
+    private class HosterData(val server: String, val language: String)
 
     /*--------------------------------Video extractors------------------------------------*/
     private val voeExtractor by lazy { VoeExtractor(client, headers) }
-    private val pixelDrainExtractor by lazy { PixelDrainExtractor() }
     private val mp4uploadExtractor by lazy { Mp4uploadExtractor(client) }
-    private val streamWishExtractor by lazy { StreamWishExtractor(client, headers) }
-    private val vidHideExtractor by lazy { VidHideExtractor(client, headers) }
-    private val yourUploadExtractor by lazy { YourUploadExtractor(client) }
-    private val doodExtractor by lazy { DoodExtractor(client) }
-    private val universalExtractor by lazy { UniversalExtractor(client) }
 
     private val megaExtractor by lazy { MegaExtractor(client) }
     private val unsExtractor by lazy { UnsExtractor(client, headers, baseUrl.toHttpUrl().host) }
-    private val streamTapeExtractor by lazy { StreamTapeExtractor(client) }
-    private val playlistUtils by lazy { PlaylistUtils(client, headers) }
 
     private suspend fun serverVideoResolver(url: String, prefix: String, serverName: String): List<Video> {
         val host = url.toHttpUrlOrNull()?.host.orEmpty().lowercase(Locale.ROOT)
@@ -328,19 +293,9 @@ abstract class AnimeAv1 :
             }
             "uns" -> unsExtractor.videosFromUrl(url, "$prefix ")
             "voe" -> voeExtractor.videosFromUrl(url, "$prefix ")
-            "pixeldrain" -> pixelDrainExtractor.videosFromUrl(url, "$prefix ")
             "mp4upload" -> mp4uploadExtractor.videosFromUrl(url, headers, prefix = "$prefix ")
-            "streamwish" -> streamWishExtractor.videosFromUrl(url, videoNameGen = { "$prefix StreamWish:$it" })
-            "filelions" -> streamWishExtractor.videosFromUrl(url, videoNameGen = { "$prefix FileLions:$it" })
-            "doodstream" -> doodExtractor.videosFromUrl(url, prefix)
-            "streamtape" -> streamTapeExtractor.videosFromUrl(url, "$prefix StreamTape")
-            "vidhide" -> {
-                val name = if (host.contains("streamhide") || host.contains("streamvid")) "StreamHideVid" else "VidHide"
-                vidHideExtractor.videosFromUrl(url, videoNameGen = { "$prefix $name:$it" })
-            }
-            "yourupload" -> yourUploadExtractor.videoFromUrl(url, headers = headers, prefix = "$prefix ")
             "player.zilla" -> hlsVideos(url, prefix)
-            else -> universalExtractor.videosFromUrl(url, headers, prefix = "$prefix ")
+            else -> emptyList()
         }
     }
 
@@ -406,14 +361,9 @@ abstract class AnimeAv1 :
             check(segmentCode in 200..299) { "HLS: el primer segmento respondio HTTP $segmentCode ($firstSegment)" }
         }
 
-        // Los segmentos vienen con extension .html: FFmpeg los rechaza salvo que se le permita.
-        playlistUtils.extractFromHls(
-            m3u,
-            referer = url,
-            masterHeadersGen = { _, _ -> hlsHeaders },
-            videoHeadersGen = { _, _, _ -> hlsHeaders },
-            videoNameGen = { quality -> "$prefix HLS:$quality" },
-        ).map { it.copy(mpvArgs = it.mpvArgs + ("demuxer-lavf-o" to "allowed_extensions=ALL")) }
+        // Los segmentos son fMP4: se sirven como DASH para poder saltar a cualquier punto.
+        val dashUrl = HlsDashServer.register(client, hlsHeaders, m3u, null)
+        listOf(Video(videoUrl = dashUrl, videoTitle = "$prefix HLS"))
     }
 
     private fun findServer(source: String): String? = if (source == "transfer" || source == "transfer.it") {
@@ -430,26 +380,18 @@ abstract class AnimeAv1 :
 
     private val conventions = listOf(
         "uns" to listOf("uns.bio", "upnshare"),
-        "streamtape" to listOf("streamtape", "strtape", "shavetape", "streamadblock"),
         "voe" to listOf("voe", "tubelessceliolymph", "simpulumlamerop", "urochsunloath", "nathanfromsubject", "yip.", "metagnathtuggers", "donaldlineelse"),
         "mp4upload" to listOf("mp4upload"),
-        "pixeldrain" to listOf("pixeldrain"),
         "player.zilla" to listOf("player.zilla", "zilla-networks"),
-        "streamwish" to listOf("wishembed", "streamwish", "strwish", "wish", "Kswplayer", "Swhoi", "Multimovies", "Uqloads", "neko-stream", "swdyu", "iplayerhls", "streamgg"),
-        "filelions" to listOf("filelions", "lion", "fviplions"),
-        "doodstream" to listOf("doodstream", "dood.", "ds2play", "doods.", "ds2video", "dooood", "d000d", "d0000d"),
-        "yourupload" to listOf("yourupload", "upload"),
-        "vidhide" to listOf("ahvsh", "streamhide", "guccihide", "streamvid", "vidhide", "kinoger", "smoothpre", "dhtpre", "peytonepre", "earnvids", "ryderjet"),
     )
 
     override fun List<Video>.sortVideos(): List<Video> {
         val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)!!
-        val server = preferences.getString(PREF_SERVER_KEY, PREF_SERVER_DEFAULT)!!
         val langPref = preferences.getString(PREF_LANG_KEY, PREF_LANG_DEFAULT)!!
         return this.sortedWith(
             compareBy(
                 { it.videoTitle.contains(langPref, true) },
-                { it.videoTitle.contains(server, true) },
+                { it.videoTitle.contains("MP4 - ") },
                 { it.videoTitle.contains(quality) },
                 { QUALITY_REGEX.find(it.videoTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 0 },
             ),
@@ -459,7 +401,7 @@ abstract class AnimeAv1 :
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         ListPreference(screen.context).apply {
             key = PREF_SERVER_KEY
-            title = "Preferred server"
+            title = "Servidor preferido"
             entries = SERVER_LIST
             entryValues = SERVER_LIST
             setDefaultValue(PREF_SERVER_DEFAULT)
@@ -468,7 +410,7 @@ abstract class AnimeAv1 :
 
         ListPreference(screen.context).apply {
             key = PREF_LANG_KEY
-            title = "Preferred Language"
+            title = "Idioma preferido"
             entries = PREF_LANG_ENTRIES
             entryValues = PREF_LANG_VALUES
             setDefaultValue(PREF_LANG_DEFAULT)
@@ -477,7 +419,7 @@ abstract class AnimeAv1 :
 
         ListPreference(screen.context).apply {
             key = PREF_QUALITY_KEY
-            title = "Preferred quality"
+            title = "Calidad preferida"
             entries = QUALITY_LIST
             entryValues = QUALITY_LIST
             setDefaultValue(PREF_QUALITY_DEFAULT)
@@ -487,8 +429,8 @@ abstract class AnimeAv1 :
         screen.addSwitchPreference(
             key = PREF_MEGA_SOFTWARE_DECODING_KEY,
             default = true,
-            title = "Use software decoding for Mega",
-            summary = "Uses software decoding in the built-in player to avoid green lines. Turn off to use your player's decoder setting.",
+            title = "Decodificación por software para Mega",
+            summary = "Evita las líneas verdes en el reproductor integrado. Desactívala para usar el decodificador configurado en tu reproductor.",
         )
     }
 }
