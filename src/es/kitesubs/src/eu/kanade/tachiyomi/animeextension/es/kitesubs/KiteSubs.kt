@@ -379,12 +379,22 @@ abstract class KiteSubs :
         // se puede reintentar en la próxima consulta.
         if (files.isEmpty()) return emptyList()
 
-        return FilenameUtils.sortBySeasonAndEpisodeDescending(files, { it.first.filename }, showFilename)
+        val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(files, { it.first.filename }, showFilename)
+
+        // Solo si hay un único archivo sin clasificar, se usa el tipo que declara el catálogo (salvo que sea serie).
+        val label = if (showFilename || sorted.count { it.display.isUnknown } != 1) {
+            null
+        } else {
+            runCatching { getCatalog() }.getOrNull()?.firstOrNull { it.anime.url == anime.url }?.workType
+                ?.takeUnless { it.isBlank() || it == "Serie" || it == "TVShort" }
+        }
+
+        return sorted
             .map { seasoned ->
                 val (file, rowDate) = seasoned.item
                 SEpisode.create().apply {
                     url = listOf(file.host.tag, file.id, file.nodeId, file.filename).joinToString(SEP)
-                    name = seasoned.display.name
+                    name = label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                     episode_number = seasoned.display.episodeNumber
                     // Se prefiere la fecha de la fila (la de publicación); si no hay, la del archivo.
                     date_upload = if (rowDate > 0L) rowDate else file.uploadedAt

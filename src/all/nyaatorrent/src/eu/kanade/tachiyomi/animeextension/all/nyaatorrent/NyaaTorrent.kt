@@ -874,7 +874,7 @@ abstract class NyaaTorrent :
         return when {
             urlString.contains("grouped=1") -> episodeListGroupedParse(urlString)
             urlString.contains("dbatch=") -> episodeListDbatchParse(document, pageUrl)
-            else -> episodeListSingleParseDocument(document, torrentIdFromUrl(urlString), includeSeedersLeechers = false)
+            else -> episodeListSingleParseDocument(document, torrentIdFromUrl(urlString), includeSeedersLeechers = false, malId = malIdFromUrl(urlString))
         }
     }
 
@@ -1255,6 +1255,7 @@ abstract class NyaaTorrent :
         includeSeedersLeechers: Boolean = false,
         liveStats: String? = null,
         forGroup: Boolean = false,
+        malId: Int? = null,
     ): List<SEpisode> {
         val magnet = magnetOf(document)
         if (magnet.isEmpty()) return emptyList()
@@ -1277,9 +1278,21 @@ abstract class NyaaTorrent :
             val fileSize = singleFile.fileSize
                 .ifEmpty { torrentSizeOf(document) }
             val display = episodeDisplay(fileName)
+            // Archivo sin clasificar en una entrada con MAL: se nombra según el tipo de anime.
+            val label = if (display.isUnknown && !useFilename && malId != null) {
+                when (malClient.details(malId)?.mediaType) {
+                    "movie" -> "Movie"
+                    "ova" -> "OVA"
+                    "ona" -> "ONA"
+                    "special", "tv_special" -> "Special"
+                    else -> null
+                }
+            } else {
+                null
+            }
             return listOf(
                 SEpisode.create().apply {
-                    name = if (useFilename) fileName else display.name
+                    name = if (useFilename) fileName else label ?: display.name
                     url = magnet
                     // episode_number = 1f para evitar "missing items" cuando se abre individualmente.
                     // En group se usa el número real (o NO_NUMBER si no se pudo leer).

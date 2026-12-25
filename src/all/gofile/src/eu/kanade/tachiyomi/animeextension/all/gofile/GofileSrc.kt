@@ -24,6 +24,7 @@ import aniyomi.lib.malclient.REMOVE_ENTRY_SETTING
 import aniyomi.lib.malclient.addMalClientIdPreference
 import aniyomi.lib.malclient.applyMalMetadata
 import aniyomi.lib.malclient.deleteHint
+import aniyomi.lib.malclient.malEpisodeLabel
 import aniyomi.lib.malclient.malResolutionDescription
 import aniyomi.lib.malclient.nestedSearchName
 import aniyomi.lib.malclient.parseEntryId
@@ -413,17 +414,29 @@ abstract class GofileSrc :
 
     // ── Episodios ─────────────────────────────────────────────────────────────
 
+    /** Nombre según MAL para el único archivo sin clasificar de la entrada; null si no aplica. */
+    private fun unknownLabel(anime: SAnime, displays: List<FilenameUtils.EpisodeDisplay>): String? {
+        if (showFilename || displays.count { it.isUnknown } != 1) return null
+        val entry = GofilePreferences.findById(preferences, rootIdFromAnimeUrl(anime.url))
+        val ref = infoFor(entry, anime.url).first ?: return null
+        val name = GofilePreferences.animeName(preferences, animeId(anime.url)) ?: anime.title
+        val resolution = malClient.resolve(ref, searchName(entry, name))
+        return malEpisodeLabel((resolution as? MalResolution.Matched)?.mal)
+    }
+
     private val showFilename: Boolean
         get() = GofilePreferences.showFilename(preferences)
 
-    private fun episodesFromContent(content: GofileContent): List<SEpisode> {
+    private fun episodesFromContent(anime: SAnime, content: GofileContent): List<SEpisode> {
         val videoFiles = content.children.filter { it.isVideo }
 
-        return FilenameUtils.sortBySeasonAndEpisodeDescending(videoFiles, { it.name }, showFilename)
+        val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(videoFiles, { it.name }, showFilename)
+        val label = unknownLabel(anime, sorted.map { it.display })
+        return sorted
             .map { seasoned ->
                 SEpisode.create().apply {
                     url = episodeUrl(content.root.id, seasoned.item.id, seasoned.item.name)
-                    name = seasoned.display.name
+                    name = label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                     episode_number = seasoned.display.episodeNumber
                     // La app usa estas fechas para estimar el próximo episodio
                     // de los animes marcados como "En emisión".
@@ -432,11 +445,11 @@ abstract class GofileSrc :
             }
     }
 
-    private fun singleEpisode(node: GofileNode, parentId: String): SEpisode {
+    private fun singleEpisode(anime: SAnime, node: GofileNode, parentId: String): SEpisode {
         val display = FilenameUtils.buildEpisodeDisplay(node.name, showFilename)
         return SEpisode.create().apply {
             url = episodeUrl(parentId, node.id, node.name)
-            name = display.name
+            name = unknownLabel(anime, listOf(display)) ?: display.name
             episode_number = 1f
             date_upload = node.created * 1000L
         }
@@ -460,22 +473,22 @@ abstract class GofileSrc :
             // Video suelto: el archivo viene completo en la URL, sin pedir nada a la red.
             animeUrl.startsWith("single::") -> {
                 val parts = animeUrl.split("::", limit = 5)
-                listOf(singleEpisode(looseVideoNode(parts[3], parts[4]), parts[2]))
+                listOf(singleEpisode(anime, looseVideoNode(parts[3], parts[4]), parts[2]))
             }
 
             // Subcarpeta hoja.
             animeUrl.startsWith("folder::") -> {
                 val folderId = animeUrl.split("::", limit = 3)[2]
                 val content = extractor.fetchContent(folderId) ?: return emptyList()
-                episodesFromContent(content)
+                episodesFromContent(anime, content)
             }
 
             // Raíz (un archivo o una carpeta solo con videos).
             else -> {
                 val content = extractor.fetchContent(rootIdFromAnimeUrl(animeUrl)) ?: return emptyList()
                 when {
-                    content.root.isFolder -> episodesFromContent(content)
-                    content.root.isVideo -> listOf(singleEpisode(content.root, content.root.id))
+                    content.root.isFolder -> episodesFromContent(anime, content)
+                    content.root.isVideo -> listOf(singleEpisode(anime, content.root, content.root.id))
                     else -> emptyList()
                 }
             }

@@ -28,6 +28,7 @@ import aniyomi.lib.malclient.addMalClientIdPreference
 import aniyomi.lib.malclient.applyMalMetadata
 import aniyomi.lib.malclient.forEntry
 import aniyomi.lib.malclient.forName
+import aniyomi.lib.malclient.malEpisodeLabel
 import aniyomi.lib.malclient.malResolutionDescription
 import aniyomi.lib.malclient.parseEntryId
 import aniyomi.lib.malclient.parseInfoEdits
@@ -717,6 +718,26 @@ abstract class Mega :
 
     // ── Episodios ─────────────────────────────────────────────────────────────
 
+    /** Nombre según MAL para el único archivo sin clasificar de la entrada; null si no aplica. */
+    private fun unknownLabel(anime: SAnime, displays: List<FilenameUtils.EpisodeDisplay>): String? {
+        if (showFilename || displays.count { it.isUnknown } != 1) return null
+        val parsed = json.decodeFromString<MegaLinkData>(anime.url)
+        val (ref, name) = when (parsed.type) {
+            "single", "multi" -> {
+                val entry = MegaPreferences.findByUrl(preferences, parsed.url) ?: return null
+                entry.mal to entry.name
+            }
+            "cloud_folder" -> {
+                val handle = parsed.folderHandle ?: return null
+                val name = cloudNameOf(handle, extractor.loggedInEmail().orEmpty()) ?: cloudFolderName(anime.title)
+                MegaPreferences.getInfoOverrides(preferences).forEntry(name, savedEntryId(handle))?.mal to name
+            }
+            else -> return null
+        }
+        val resolution = malClient.resolve(ref ?: return null, name)
+        return malEpisodeLabel((resolution as? MalResolution.Matched)?.mal)
+    }
+
     private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
 
     // Bloqueante (API de MEGA + descifrado): se llama desde Dispatchers.IO.
@@ -735,7 +756,7 @@ abstract class Mega :
             val display = FilenameUtils.buildEpisodeDisplay(meta?.name ?: "Video", showFilename)
             return listOf(
                 SEpisode.create().apply {
-                    name = display.name
+                    name = unknownLabel(anime, listOf(display)) ?: display.name
                     scanlator = meta?.size?.let { formatBytes(it) } ?: (parsed.info?.size ?: "")
                     url = MegaEpisodeData(fileHandle = link.handle, fileKey = link.key, folderHandle = null).toJsonString()
                     episode_number = 1F
@@ -791,10 +812,12 @@ abstract class Mega :
                 )
             }
 
-            return FilenameUtils.sortBySeasonAndEpisodeDescending(videoNodes, { it.name }, showFilename)
+            val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(videoNodes, { it.name }, showFilename)
+            val label = unknownLabel(anime, sorted.map { it.display })
+            return sorted
                 .map { seasoned ->
                     SEpisode.create().apply {
-                        name = seasoned.display.name
+                        name = label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                         url = MegaEpisodeData(fileHandle = seasoned.item.handle, fileKey = null, folderHandle = null, fromCloudDrive = true).toJsonString()
                         episode_number = seasoned.display.episodeNumber
                         date_upload = seasoned.item.timestamp
@@ -839,10 +862,12 @@ abstract class Mega :
         // episodios numerados de mayor a menor; nombre real del archivo (si
         // showFilename) o etiqueta genérica ("Episodio 24", "OP 2") según
         // categoría y número detectados.
-        return FilenameUtils.sortBySeasonAndEpisodeDescending(videoNodes, { it.name }, showFilename)
+        val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(videoNodes, { it.name }, showFilename)
+        val label = unknownLabel(anime, sorted.map { it.display })
+        return sorted
             .map { seasoned ->
                 SEpisode.create().apply {
-                    name = seasoned.display.name
+                    name = label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                     url = MegaEpisodeData(fileHandle = seasoned.item.handle, fileKey = null, folderHandle = link.handle).toJsonString()
                     episode_number = seasoned.display.episodeNumber
                     date_upload = seasoned.item.timestamp

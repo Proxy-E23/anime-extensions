@@ -21,6 +21,7 @@ import aniyomi.lib.malclient.REMOVE_ENTRY_SETTING
 import aniyomi.lib.malclient.addMalClientIdPreference
 import aniyomi.lib.malclient.applyMalMetadata
 import aniyomi.lib.malclient.deleteHint
+import aniyomi.lib.malclient.malEpisodeLabel
 import aniyomi.lib.malclient.malResolutionDescription
 import aniyomi.lib.malclient.nestedSearchName
 import aniyomi.lib.malclient.parseEntryId
@@ -129,6 +130,17 @@ abstract class MediaFireSrc :
         val id = animeId(url)
         val manual = MediaFirePreferences.manualFansub(preferences, id) ?: entry.fansub
         return manual?.ifBlank { null } ?: MediaFirePreferences.detectedFansub(preferences, id)
+    }
+
+    /** Enlace guardado del que sale un anime; null si no se sabe. */
+    private fun entryFor(url: String): MediaFirePreferences.Entry? {
+        val rootKey = MediaFirePreferences.animeRoot(preferences, animeId(url)) ?: when (val ref = parseAnimeUrl(url)) {
+            is AnimeUrlRef.RootFile -> linkKey(ref.entryUrl)
+            is AnimeUrlRef.RootFolder -> linkKey(ref.entryUrl)
+            is AnimeUrlRef.ExpandedFolder -> ref.key
+            else -> null
+        }
+        return MediaFirePreferences.getEntries(preferences).firstOrNull { linkKey(it.url) == rootKey }
     }
 
     private fun plainDescription(entry: MediaFirePreferences.Entry, url: String): String = deleteHint(animeId(url)) +
@@ -448,15 +460,8 @@ abstract class MediaFireSrc :
             return@withContext anime.apply { description = "$missingText\n\n" + deleteHint(id) }
         }
 
-        val rootKey = MediaFirePreferences.animeRoot(preferences, id) ?: when (val ref = parseAnimeUrl(animeUrl)) {
-            is AnimeUrlRef.RootFile -> linkKey(ref.entryUrl)
-            is AnimeUrlRef.RootFolder -> linkKey(ref.entryUrl)
-            is AnimeUrlRef.ExpandedFolder -> ref.key
-            else -> null
-        }
         // Sin saber de qué enlace viene, se deja como está.
-        val entry = MediaFirePreferences.getEntries(preferences).firstOrNull { linkKey(it.url) == rootKey }
-            ?: return@withContext anime
+        val entry = entryFor(animeUrl) ?: return@withContext anime
         val name = MediaFirePreferences.animeName(preferences, id) ?: anime.title
         val (ref, manualStatus) = infoFor(entry, animeUrl)
 
@@ -484,6 +489,16 @@ abstract class MediaFireSrc :
 
     // ── Episodios ─────────────────────────────────────────────────────────────
 
+    /** Nombre según MAL para el único archivo sin clasificar de la entrada; null si no aplica. */
+    private fun unknownLabel(anime: SAnime, displays: List<FilenameUtils.EpisodeDisplay>): String? {
+        if (showFilename || displays.count { it.isUnknown } != 1) return null
+        val entry = entryFor(anime.url) ?: return null
+        val ref = infoFor(entry, anime.url).first ?: return null
+        val name = MediaFirePreferences.animeName(preferences, animeId(anime.url)) ?: anime.title
+        val resolution = malClient.resolve(ref, nestedSearchName(name, entry.name))
+        return malEpisodeLabel((resolution as? MalResolution.Matched)?.mal)
+    }
+
     private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
 
     // Bloqueante (consulta MediaFire): se llama desde Dispatchers.IO.
@@ -500,7 +515,7 @@ abstract class MediaFireSrc :
             return listOf(
                 SEpisode.create().apply {
                     this.url = "file::${ref.quickkey}::${ref.filename}"
-                    name = display.name
+                    name = unknownLabel(anime, listOf(display)) ?: display.name
                     episode_number = 1f
                     date_upload = 0L
                 },
@@ -514,7 +529,7 @@ abstract class MediaFireSrc :
             return listOf(
                 SEpisode.create().apply {
                     this.url = "file::${link.quickkey}::$filename"
-                    name = display.name
+                    name = unknownLabel(anime, listOf(display)) ?: display.name
                     episode_number = 1f
                     date_upload = 0L
                 },
@@ -529,11 +544,13 @@ abstract class MediaFireSrc :
 
         val videoFiles: List<MediaFireFolderEntry> = extractor.listFiles(key).filter { isVideo(it.filename) }
 
-        return FilenameUtils.sortBySeasonAndEpisodeDescending(videoFiles, { it.filename }, showFilename)
+        val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(videoFiles, { it.filename }, showFilename)
+        val label = unknownLabel(anime, sorted.map { it.display })
+        return sorted
             .map { seasoned ->
                 SEpisode.create().apply {
                     this.url = "file::${seasoned.item.quickkey}::${seasoned.item.filename}"
-                    name = seasoned.display.name
+                    name = label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                     episode_number = seasoned.display.episodeNumber
                     date_upload = runCatching {
                         dateFormat.parse(seasoned.item.created)?.time ?: 0L

@@ -388,6 +388,9 @@ abstract class AniGram :
 
     // ---------- episodios ----------
 
+    // Se usa el "Tipo:" de la ficha tal como está escrito, salvo que solo indique que es una serie.
+    private fun nombrePorTipo(tipo: String): String? = tipo.takeUnless { Catalogo.normalizar(it) in setOf("anime", "serie", "tv") }
+
     private fun formatearTamano(bytes: Long): String = when {
         bytes <= 0L -> ""
         bytes >= 1024L * 1024L * 1024L -> String.format("%.2f GB", bytes / 1073741824.0)
@@ -414,9 +417,12 @@ abstract class AniGram :
             { Catalogo.nombreParaLibreria(it.nombre) },
             showFilename,
         )
+        // Solo si hay un único archivo sin clasificar y no se muestran los nombres reales
+        val unico = !showFilename && ordenados.count { it.display.isUnknown } == 1
+        val etiqueta = if (unico) Catalogo.buscarPorClave("$enlace|$mensajeId")?.tipo?.let(::nombrePorTipo) else null
         return ordenados.map { ep ->
             SEpisode.create().apply {
-                name = ep.display.name
+                name = etiqueta?.takeIf { ep.display.isUnknown } ?: ep.display.name
                 episode_number = ep.display.episodeNumber
                 url = "${ep.item.chatId}|${ep.item.mensajeId}"
                 scanlator = formatearTamano(ep.item.tamano).ifBlank { null }

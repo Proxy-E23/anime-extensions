@@ -201,10 +201,20 @@ abstract class DantalianSubs :
 
         val episodes = findDriveFolderLink(document)?.let { folderUrl ->
             val scraped = gdScraper.scrapeEpisodes(folderUrl)
-            FilenameUtils.sortBySeasonAndEpisodeDescending(scraped, { it.name }, showFilename)
+            val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(scraped, { it.name }, showFilename)
+
+            // En películas y OVA, el campo "Episodios" de la ficha indica el tipo en lugar de un número.
+            val label = if (showFilename || sorted.count { it.display.isUnknown } != 1) {
+                null
+            } else {
+                val info = document.selectFirst(".entry-content p")?.text().orEmpty()
+                REGEX_EPISODIOS.find(info)?.groupValues?.get(1)?.trim()?.takeIf { REGEX_TIPO.matches(it) }
+            }
+
+            sorted
                 .map { seasoned ->
                     SEpisode.create().apply {
-                        name = seasoned.display.name
+                        name = label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                         url = seasoned.item.url
                         episode_number = seasoned.display.episodeNumber
                         date_upload = seasoned.item.dateUploadMillis
@@ -297,6 +307,7 @@ abstract class DantalianSubs :
         // sola línea. Cada regex corta en la siguiente etiqueta conocida o fin de texto.
         private const val NEXT_LABEL = """(?=\s*(?:Fuente de video|Estado|Episodios|Codec|Resoluci[oó]n):|$)"""
         private val REGEX_ESTADO = Regex("""Estado:\s*(.+?)$NEXT_LABEL""", RegexOption.IGNORE_CASE)
+        private val REGEX_TIPO = Regex("""(?i)(ova|ona|pel[ií]cula|especial|movie|special)s?""")
         private val REGEX_EPISODIOS = Regex("""Episodios:\s*(.+?)$NEXT_LABEL""", RegexOption.IGNORE_CASE)
         private val REGEX_CODEC = Regex("""Codec:\s*(.+?)$NEXT_LABEL""", RegexOption.IGNORE_CASE)
         private val REGEX_RESOLUCION = Regex("""Resoluci[oó]n:\s*(.+?)$NEXT_LABEL""", RegexOption.IGNORE_CASE)

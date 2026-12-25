@@ -338,8 +338,9 @@ object FilenameUtils {
      *
      * @param name nombre mostrado (según [showFilename])
      * @param episodeNumber valor listo para asignar a `SEpisode.episode_number`
+     * @param isUnknown true si no se pudo clasificar el archivo; la extensión decide si cambia el nombre
      */
-    data class EpisodeDisplay(val name: String, val episodeNumber: Float)
+    data class EpisodeDisplay(val name: String, val episodeNumber: Float, val isUnknown: Boolean = false)
 
     /**
      * Resuelve en una sola llamada lo que casi todas las extensiones que
@@ -407,7 +408,7 @@ object FilenameUtils {
             else -> -9999F
         }
 
-        return EpisodeDisplay(name, episodeNumber)
+        return EpisodeDisplay(name, episodeNumber, category == EpisodeCategory.UNKNOWN)
     }
 
     /**
@@ -510,7 +511,7 @@ object FilenameUtils {
         var nextUnknownNumber = maxRealEpisodeNumber + 1
         val withUnknownFixed = seasoned.map { s ->
             if (s.display.episodeNumber == -9999F) {
-                val fixed = SeasonedEpisode(s.item, EpisodeDisplay(s.display.name, nextUnknownNumber))
+                val fixed = SeasonedEpisode(s.item, s.display.copy(episodeNumber = nextUnknownNumber))
                 nextUnknownNumber += 1F
                 fixed
             } else {

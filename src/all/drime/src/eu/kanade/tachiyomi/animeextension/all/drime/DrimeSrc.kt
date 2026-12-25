@@ -26,6 +26,7 @@ import aniyomi.lib.malclient.addMalClientIdPreference
 import aniyomi.lib.malclient.applyMalMetadata
 import aniyomi.lib.malclient.deleteHint
 import aniyomi.lib.malclient.entryIdLine
+import aniyomi.lib.malclient.malEpisodeLabel
 import aniyomi.lib.malclient.malResolutionDescription
 import aniyomi.lib.malclient.nestedSearchName
 import aniyomi.lib.malclient.parseEntryId
@@ -573,14 +574,29 @@ abstract class DrimeSrc :
 
     // ── Episodios ─────────────────────────────────────────────────────────────
 
-    private fun episodesFromChildren(children: List<DrimeNode>, urlOf: (DrimeNode) -> String): List<SEpisode> {
+    /** Nombre según MAL para el único archivo sin clasificar de la entrada; null si no aplica. */
+    private fun unknownLabel(anime: SAnime, displays: List<FilenameUtils.EpisodeDisplay>): String? {
+        if (showFilename || displays.count { it.isUnknown } != 1) return null
+        val url = anime.url
+        val cloud = isDriveUrl(url)
+        val entry = if (cloud) null else DrimePreferences.findByHash(preferences, hashFromAnimeUrl(url))
+        if (if (cloud) driveRoot(url) == null else entry == null) return null
+        val ref = infoFor(entry, url).first ?: return null
+        val name = DrimePreferences.animeName(preferences, animeId(url)) ?: anime.title
+        val resolution = malClient.resolve(ref, searchName(entry, url, name))
+        return malEpisodeLabel((resolution as? MalResolution.Matched)?.mal)
+    }
+
+    private fun episodesFromChildren(anime: SAnime, children: List<DrimeNode>, urlOf: (DrimeNode) -> String): List<SEpisode> {
         val videoFiles = children.filter { it.isVideo }
 
-        return FilenameUtils.sortBySeasonAndEpisodeDescending(videoFiles, { it.name }, showFilename)
+        val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(videoFiles, { it.name }, showFilename)
+        val label = unknownLabel(anime, sorted.map { it.display })
+        return sorted
             .map { seasoned ->
                 SEpisode.create().apply {
                     url = urlOf(seasoned.item)
-                    name = seasoned.display.name
+                    name = label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                     episode_number = seasoned.display.episodeNumber
                     // La app usa estas fechas para estimar el próximo episodio
                     // de los animes marcados como "En emisión".
@@ -589,11 +605,11 @@ abstract class DrimeSrc :
             }
     }
 
-    private fun singleEpisode(node: DrimeNode, url: String): SEpisode {
+    private fun singleEpisode(anime: SAnime, node: DrimeNode, url: String): SEpisode {
         val display = FilenameUtils.buildEpisodeDisplay(node.name, showFilename)
         return SEpisode.create().apply {
             this.url = url
-            name = display.name
+            name = unknownLabel(anime, listOf(display)) ?: display.name
             episode_number = 1f
             date_upload = parseDate(node.created)
         }
@@ -620,20 +636,20 @@ abstract class DrimeSrc :
             // Mi Drive: carpeta hoja.
             animeUrl.startsWith("drive::") -> {
                 val listing = extractor.listDrive(requireToken(), hashFromAnimeUrl(animeUrl)) ?: return emptyList()
-                episodesFromChildren(listing.children) { "dfile::${it.hash}::${it.name}" }
+                episodesFromChildren(anime, listing.children) { "dfile::${it.hash}::${it.name}" }
             }
 
             // Mi Drive: video suelto (el archivo viene completo en la URL, sin pedir nada a la red).
             animeUrl.startsWith("dsingle::") -> {
                 val parts = animeUrl.split("::", limit = 3)
-                listOf(singleEpisode(looseVideoNode(parts[1], parts[2]), "dfile::${parts[1]}::${parts[2]}"))
+                listOf(singleEpisode(anime, looseVideoNode(parts[1], parts[2]), "dfile::${parts[1]}::${parts[2]}"))
             }
 
             // Enlace público: video suelto.
             animeUrl.startsWith("single::") -> {
                 val parts = animeUrl.split("::", limit = 5)
                 val node = looseVideoNode(parts[3], parts[4])
-                listOf(singleEpisode(node, episodeUrl(parts[1], parts[2].toLong(), node.hash, node.name)))
+                listOf(singleEpisode(anime, node, episodeUrl(parts[1], parts[2].toLong(), node.hash, node.name)))
             }
 
             // Enlace público: subcarpeta hoja.
@@ -641,18 +657,18 @@ abstract class DrimeSrc :
                 val hash = hashFromAnimeUrl(animeUrl)
                 val folderHash = animeUrl.split("::", limit = 3)[2]
                 val share = extractor.fetchShare(hash, folderHash) ?: return emptyList()
-                episodesFromChildren(share.children) { episodeUrl(share.hash, share.linkId, it.hash, it.name) }
+                episodesFromChildren(anime, share.children) { episodeUrl(share.hash, share.linkId, it.hash, it.name) }
             }
 
             // Enlace público: raíz (un archivo o una carpeta solo con videos).
             else -> {
                 val share = extractor.fetchShare(hashFromAnimeUrl(animeUrl)) ?: return emptyList()
                 when {
-                    share.root.isFolder -> episodesFromChildren(share.children) {
+                    share.root.isFolder -> episodesFromChildren(anime, share.children) {
                         episodeUrl(share.hash, share.linkId, it.hash, it.name)
                     }
                     share.root.isVideo -> listOf(
-                        singleEpisode(share.root, episodeUrl(share.hash, share.linkId, share.root.hash, share.root.name)),
+                        singleEpisode(anime, share.root, episodeUrl(share.hash, share.linkId, share.root.hash, share.root.name)),
                     )
                     else -> emptyList()
                 }

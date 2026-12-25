@@ -21,6 +21,7 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.useAsJsoup
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -43,20 +44,25 @@ abstract class BeatZAnime :
         get() = BeatZAnimePreferences.showFilename(preferences)
 
     // ============================== Popular ===============================
-    // El catálogo completo vive en /lista-animes/ sin paginación de servidor.
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage {
-        val document = client.get("$baseUrl/lista-animes/", headers).useAsJsoup()
+    override suspend fun getPopularAnime(page: Int): AnimesPage = getCatalogPage(catalogUrl(page), page)
+
+    private fun catalogUrl(page: Int) = "$baseUrl/lista-animes/".toHttpUrl().newBuilder()
+        .addQueryParameter("pagina", page.toString())
+
+    private suspend fun getCatalogPage(url: HttpUrl.Builder, page: Int): AnimesPage {
+        val document = client.get(url.build(), headers).useAsJsoup()
         val animes = document.select(CATALOG_SELECTOR).mapNotNull(::catalogAnime)
-        return AnimesPage(animes, false)
+        val hasNextPage = document.selectFirst("a[href*=pagina=${page + 1}]") != null
+        return AnimesPage(animes, hasNextPage)
     }
 
     private fun catalogAnime(element: Element): SAnime? {
-        val link = element.selectFirst("a.anime-poster-link") ?: return null
+        val link = element.selectFirst("a.anime-card-link") ?: return null
         return SAnime.create().apply {
             thumbnail_url = element.selectFirst("img.anime-poster")?.imgAttr()
             setUrlWithoutDomain(link.attr("abs:href"))
-            title = element.selectFirst("span.overlay-title-link")?.text().orEmpty()
+            title = element.selectFirst("h2.anime-card-title")?.text().orEmpty()
         }
     }
 
@@ -83,38 +89,20 @@ abstract class BeatZAnime :
     }
 
     // =============================== Search ===============================
-    // /lista-animes/ no filtra en el servidor: siempre devuelve el catálogo
-    // completo, con los datos de filtro en atributos data-* de cada tarjeta,
-    // y el sitio filtra en el navegador con JS. Como la extensión no ejecuta
-    // JS, el filtrado se replica aquí en Kotlin.
+    // El sitio filtra y pagina en el servidor con los parámetros de su formulario.
 
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
-        val document = client.get("$baseUrl/lista-animes/", headers).useAsJsoup()
-
-        val source = filters.firstInstanceOrNull<SourceFilter>()?.getValue().orEmpty()
-        val status = filters.firstInstanceOrNull<StatusFilter>()?.getValue().orEmpty()
-        val type = filters.firstInstanceOrNull<TypeFilter>()?.getValue().orEmpty()
-
-        val normQuery = query.normalizeForCompare()
-        val normSource = source.normalizeForCompare()
-        val normStatus = status.normalizeForCompare()
-        val normType = type.normalizeForCompare()
-
-        val animes = document.select(CATALOG_SELECTOR).filter { element ->
-            val name = element.attr("data-name").normalizeForCompare()
-            val fuente = element.attr("data-fuente").normalizeForCompare()
-            val estado = element.attr("data-estado").normalizeForCompare()
-            val tipo = element.attr("data-tipo").normalizeForCompare()
-
-            val matchQuery = normQuery.isEmpty() || name.contains(normQuery)
-            val matchSource = normSource.isEmpty() || fuente.contains(normSource)
-            val matchStatus = normStatus.isEmpty() || estado == normStatus
-            val matchType = normType.isEmpty() || tipo == normType
-
-            matchQuery && matchSource && matchStatus && matchType
-        }.mapNotNull(::catalogAnime)
-
-        return AnimesPage(animes, false)
+        val url = catalogUrl(page)
+        val params = listOf(
+            "buscar" to query.trim(),
+            "fuente" to filters.firstInstanceOrNull<SourceFilter>()?.getValue().orEmpty(),
+            "estado" to filters.firstInstanceOrNull<StatusFilter>()?.getValue().orEmpty(),
+            "tipo-anime" to filters.firstInstanceOrNull<TypeFilter>()?.getValue().orEmpty(),
+        )
+        params.forEach { (name, value) ->
+            if (value.isNotEmpty()) url.addQueryParameter(name, value)
+        }
+        return getCatalogPage(url, page)
     }
 
     private fun String.normalizeForCompare(): String = this
@@ -178,22 +166,30 @@ abstract class BeatZAnime :
         // incremental dentro de la recursión.
         val rawFiles = mutableListOf<RawFileEntry>()
 
-        val onclickAttr = document.select("button[onclick*=$indexHost]").firstOrNull { btn ->
-            val onclick = btn.attr("onclick")
-            onclick.contains(indexHost) && !onclick.contains("/d/")
-        }?.attr("onclick") ?: throw Exception("No se encontró el enlace a la carpeta de $indexHost")
-
-        val folderUrl = Regex("""window\.open\('([^']+)'""").find(onclickAttr)?.groupValues?.get(1)
-            ?: throw Exception("No se pudo extraer la URL de la carpeta")
+        // Enlace a la carpeta del índice; los que llevan /d/ son descargas directas.
+        val folderUrl = document.select("a[href*=$indexHost]")
+            .map { it.attr("href") }
+            .firstOrNull { "/d/" !in it }
+            ?: throw Exception("No se encontró el enlace a la carpeta de $indexHost")
 
         val basePath = "/" + folderUrl.toHttpUrl().pathSegments.joinToString("/")
 
         traverseFolder(basePath, "", 0, rawFiles)
 
-        return FilenameUtils.sortBySeasonAndEpisodeDescending(rawFiles, { it.name }, showFilename)
+        val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(rawFiles, { it.name }, showFilename)
+
+        // Solo si hay un único archivo sin clasificar, se usa el tipo de la ficha (salvo que sea serie).
+        val label = if (showFilename || sorted.count { it.display.isUnknown } != 1) {
+            null
+        } else {
+            document.selectFirst("a.poster-type")?.text()
+                ?.takeUnless { it.isBlank() || it.normalizeForCompare() in setOf("serie", "anime", "tv") }
+        }
+
+        return sorted
             .map { seasoned ->
                 SEpisode.create().apply {
-                    name = seasoned.display.name
+                    name = label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                     url = seasoned.item.url
                     episode_number = seasoned.display.episodeNumber
                     scanlator = buildList {
@@ -235,7 +231,7 @@ abstract class BeatZAnime :
 
         val data = client.post(apiUrl, apiHeaders, jsonBody).parseAs<IndexResponseDto>()
 
-        data.data.content.forEach { item ->
+        data.data.content.orEmpty().forEach { item ->
             if (item.is_dir) {
                 traverseFolder("$path/${item.name}", item.name, recursionDepth + 1, rawFiles)
             } else {
@@ -270,7 +266,7 @@ abstract class BeatZAnime :
     ) {
         @Serializable
         class DataDto(
-            val content: List<ItemDto>,
+            val content: List<ItemDto>? = null,
         ) {
             @Serializable
             class ItemDto(

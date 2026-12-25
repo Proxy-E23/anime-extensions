@@ -29,6 +29,7 @@ import aniyomi.lib.malclient.addMalClientIdPreference
 import aniyomi.lib.malclient.applyMalMetadata
 import aniyomi.lib.malclient.deleteHint
 import aniyomi.lib.malclient.entryIdLine
+import aniyomi.lib.malclient.malEpisodeLabel
 import aniyomi.lib.malclient.malResolutionDescription
 import aniyomi.lib.malclient.nestedSearchName
 import aniyomi.lib.malclient.parseEntryId
@@ -709,6 +710,16 @@ abstract class GoogleDrive :
 
     // ============================== Episodes ==============================
 
+    /** Nombre según MAL para el único archivo sin clasificar de la entrada; null si no aplica. */
+    private fun unknownLabel(anime: SAnime, data: LinkData, displays: List<FilenameUtils.EpisodeDisplay>): String? {
+        if (GoogleDrivePreferences.showFilename(preferences) || displays.count { it.isUnknown } != 1) return null
+        val entry = if (data.isCloud()) null else resolveEntry(data.url)
+        val ref = infoFor(entry, data).first ?: return null
+        val name = GoogleDrivePreferences.animeName(preferences, animeId(data)) ?: anime.title.removePrefix(CLOUD_PREFIX)
+        val resolution = malClient.resolve(ref, searchName(entry, data, name))
+        return malEpisodeLabel((resolution as? MalResolution.Matched)?.mal)
+    }
+
     private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
 
     // Bloqueante (consulta Google Drive): se llama desde Dispatchers.IO.
@@ -731,7 +742,7 @@ abstract class GoogleDrive :
 
             return listOf(
                 SEpisode.create().apply {
-                    name = display.name
+                    name = unknownLabel(anime, parsed, listOf(display)) ?: display.name
                     scanlator = size
                     url = parsed.url
                     episode_number = display.episodeNumber
@@ -779,10 +790,12 @@ abstract class GoogleDrive :
         val showFilename = GoogleDrivePreferences.showFilename(preferences)
 
         // El rango start/stop ya se aplicó dentro de scrapeEpisodes, por posición original.
-        return FilenameUtils.sortBySeasonAndEpisodeDescending(scraped, { it.name }, showFilename)
+        val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(scraped, { it.name }, showFilename)
+        val label = unknownLabel(anime, parsed, sorted.map { it.display })
+        return sorted
             .map { seasoned ->
                 SEpisode.create().apply {
-                    name = seasoned.display.name
+                    name = label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                     url = seasoned.item.url
                     episode_number = seasoned.display.episodeNumber
                     date_upload = seasoned.item.dateUploadMillis

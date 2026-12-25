@@ -42,3 +42,12 @@ fun cleanMalSynopsis(synopsis: String?): String? {
     }
     return text.ifEmpty { null }
 }
+
+/** Nombre de episodio según el tipo en MAL; null si es una serie o no se conoce. */
+fun malEpisodeLabel(mal: MalAnime?): String? = when (mal?.mediaType) {
+    "movie" -> "Movie"
+    "ova" -> "OVA"
+    "ona" -> "ONA"
+    "special", "tv_special" -> "Special"
+    else -> null
+}
