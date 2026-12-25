@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "Nyaa (Torrent)"
-    versionCode = 27
+    versionCode = 28
     contentWarning = ContentWarning.MIXED
     libVersion = "16"
 
