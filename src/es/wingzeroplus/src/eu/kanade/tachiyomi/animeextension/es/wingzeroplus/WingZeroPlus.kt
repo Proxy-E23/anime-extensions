@@ -1,8 +1,9 @@
 package eu.kanade.tachiyomi.animeextension.es.wingzeroplus
 
 import androidx.preference.PreferenceScreen
-import aniyomi.lib.filenameutils.FilenameUtils
-import aniyomi.lib.googledriveextractor.GoogleDriveExtractor
+import aniyomi.lib.mp4fixproxy.Mp4FixProxy
+import aniyomi.lib.mp4fixproxy.addMp4FixPreference
+import aniyomi.lib.mp4fixproxy.isMp4FixEnabled
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
@@ -11,23 +12,25 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Video
 import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
-import keiyoushi.utils.addSwitchPreference
+import keiyoushi.utils.addListPreference
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.tryParse
 import keiyoushi.utils.useAsJsoup
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Locale
 
 @Source
 abstract class WingZeroPlus :
@@ -36,304 +39,109 @@ abstract class WingZeroPlus :
 
     override val supportsLatest = true
 
-    private val gdExtractor by lazy { GoogleDriveExtractor(client, headers) }
-
     private val preferences by getPreferencesLazy()
 
-    private val showFilename: Boolean
-        get() = WingZeroPlusPreferences.showFilename(preferences)
+    private val nsfwMode: String
+        get() = WingZeroPlusPreferences.nsfwMode(preferences)
 
-    // ============================== Utilidades ============================
+    // ============================== Listados ==============================
 
-    // Selector común de las tarjetas de serie/película (Populares y Búsqueda).
-    private val animeSelector = "div#tm-right-section div.uk-grid div.uk-margin-bottom"
+    override suspend fun getPopularAnime(page: Int): AnimesPage = fetchCatalog(page, "", AnimeFilterList(OrderFilter(DEFAULT_POPULAR_ORDER)))
 
-    private fun animeFromElement(element: Element): SAnime? {
-        val anchor = element.selectFirst("a.uk-position-cover") ?: return null
-        val animeUrl = anchor.attr("href").removePrefix(baseUrl)
-        if (animeUrl.isBlank()) return null
-        return SAnime.create().apply {
-            url = animeUrl
-            thumbnail_url = element.selectFirst("img")?.attr("src")
-            title = element.selectFirst("h5.uk-panel-title")?.text() ?: ""
-        }
-    }
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = fetchCatalog(page, query, filters)
 
-    private fun parseAnimeList(document: Document): List<SAnime> = document.select(animeSelector).mapNotNull(::animeFromElement)
+    private suspend fun fetchCatalog(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+        val mode = nsfwMode
+        val url = "$baseUrl/series/".toHttpUrl().newBuilder().apply {
+            addQueryParameter("categoria", filters.firstInstanceOrNull<CategoryFilter>()?.value() ?: "todo")
+            // Oculta las series que solo tienen torrent
+            addQueryParameter("modo", "online")
+            addQueryParameter("orden", filters.firstInstanceOrNull<OrderFilter>()?.value() ?: "titulo")
+            filters.firstInstanceOrNull<TypeFilter>()?.value()?.let { addQueryParameter("tipo", it) }
+            filters.firstInstanceOrNull<StatusFilter>()?.value()?.let { addQueryParameter("estado", it) }
 
-    // Reintenta ante fallos de conexión transitorios (p. ej. errores de HTTP/2)
-    // antes de rendirse.
-    private suspend fun getDocumentWithRetry(url: String, maxAttempts: Int = 3): Document {
-        var lastError: IOException? = null
-        for (attempt in 0 until maxAttempts) {
-            try {
-                return client.get(url, headers).useAsJsoup()
-            } catch (e: IOException) {
-                lastError = e
-                if (attempt < maxAttempts - 1) delay(500L * (attempt + 1))
+            val genre = if (mode == WingZeroPlusPreferences.NSFW_ONLY) {
+                NSFW_GENRE
+            } else {
+                filters.firstInstanceOrNull<GenreFilter>()?.value()
             }
-        }
-        throw IOException("No se pudo completar la petición a $url", lastError)
+            genre?.let { addQueryParameter("genero", it) }
+
+            if (query.isNotBlank()) addQueryParameter("q", query.trim())
+            addQueryParameter("page", page.toString())
+        }.build()
+
+        val document = client.get(url, headers).useAsJsoup()
+        var animes = parseCards(document)
+        if (mode == WingZeroPlusPreferences.NSFW_HIDE) animes = hideNsfw(animes)
+
+        // Contador con formato "Mostrando <b>1–24</b> de <b>1.128</b>"
+        val counter = document.select("div.ct-res b").map { it.text() }
+        val shown = counter.getOrNull(0)?.substringAfter("–")?.toNumber() ?: 0
+        val total = counter.getOrNull(1)?.toNumber() ?: 0
+
+        return AnimesPage(animes, shown < total)
     }
 
-    // Lee el número de la última página del paginador de UIkit, p. ej.:
-    // <li class="page-item"><a href="?p=7">7</a></li>
-    private fun parseLastPageNumber(document: Document): Int {
-        val pageLinks = document.select("ul.uk-pagination li.page-item a[href]")
-        val activePage = document.selectFirst("ul.uk-pagination li.uk-active span")?.text()?.toIntOrNull() ?: 1
-        val maxFromLinks = pageLinks.mapNotNull { link ->
-            Regex("""[?&]p=(\d+)""").find(link.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
-        }.maxOrNull() ?: activePage
-        return maxOf(activePage, maxFromLinks)
+    private fun String.toNumber(): Int? = filter(Char::isDigit).toIntOrNull()
+
+    private fun parseCards(document: Document): List<SAnime> = document.select("a.serie-card").map { card ->
+        SAnime.create().apply {
+            url = card.attr("abs:href").toRelative()
+            title = card.selectFirst("h3")!!.text()
+            thumbnail_url = card.selectFirst("img")?.attr("abs:src")
+        }
     }
 
-    // ============================== Popular ===============================
-
-    // El sitio pagina "series" de más antiguo a más reciente. Para mostrar lo más
-    // nuevo primero, pedimos el total de páginas una vez y navegamos en reversa.
-    // Se cachea porque no cambia dentro de la misma sesión de la extensión.
-    private var popularTotalPages: Int? = null
-
-    // Cachea cada página real ya parseada (clave = número de página real) para no
-    // repetir la petición HTTP si el usuario navega hacia atrás en el mismo scroll.
-    private val popularPageCache = mutableMapOf<Int, List<SAnime>>()
-
-    override suspend fun getPopularAnime(page: Int): AnimesPage {
-        // Si no conocemos el total de páginas todavía, lo obtenemos pidiendo la
-        // página 1 del sitio y leyendo su paginador.
-        val totalPages = popularTotalPages ?: run {
-            val firstDocument = getDocumentWithRetry("$baseUrl/series?p=1")
-            val total = parseLastPageNumber(firstDocument)
-            popularTotalPages = total
-            // La página 1 del sitio es la más antigua, que corresponde al último
-            // "page" que pedirá Aniyomi: la cacheamos ya parseada para no repetirla.
-            popularPageCache[1] = parseAnimeList(firstDocument)
-            total
-        }
-
-        // Traducimos la página que pide Aniyomi a la página real del sitio,
-        // recorrida de más reciente a más antigua.
-        val realPage = totalPages - page + 1
-        if (realPage < 1) return AnimesPage(emptyList(), false)
-
-        val animesInSiteOrder = popularPageCache.getOrPut(realPage) {
-            parseAnimeList(getDocumentWithRetry("$baseUrl/series?p=$realPage"))
-        }
-
-        // Dentro de cada página, más nuevo arriba, más viejo abajo.
-        val animes = animesInSiteOrder.reversed()
-
-        val hasNext = page < totalPages
-        return AnimesPage(animes, hasNext)
-    }
-
-    // =============================== Latest ===============================
-    // "Recientes" toma la sección "Últimos episodios" de la home, que lista episodios
-    // (una serie se repite por cada episodio reciente). Deduplicamos quedándonos con la
-    // primera aparición de cada serie, que es su capítulo más reciente. No hay paginación
-    // real, así que siempre devolvemos hasNextPage = false. Se cachea en memoria para no
-    // repetir la petición a la home dentro de la misma sesión.
-    private var latestAnimesCache: List<SAnime>? = null
-
-    // La home también tiene "Películas recientes" con la misma clase contenedora, así que
-    // distinguimos por la presencia de <p id="episode"> (las películas no lo tienen).
-    private val latestSelector = "div#tm-right-section div.uk-grid div.uk-width-1-3.uk-margin-bottom"
+    private fun String.toRelative(): String = removePrefix(baseUrl).substringBefore("?")
 
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        latestAnimesCache?.let { return AnimesPage(it, false) }
+        val document = client.get("$baseUrl/recientes.php?p=$page", headers).useAsJsoup()
+        var animes = document.select("div.rc-item").mapNotNull(::latestFromElement).distinctBy { it.url }
 
-        val document = getDocumentWithRetry(baseUrl)
-        val animes = document.select(latestSelector)
-            .filter { el -> el.selectFirst("p#episode") != null } // descarta "Películas recientes"
-            .mapNotNull(::latestAnimeFromElement)
-            .distinctBy { it.url }
+        when (nsfwMode) {
+            WingZeroPlusPreferences.NSFW_HIDE -> animes = hideNsfw(animes)
+            WingZeroPlusPreferences.NSFW_ONLY -> {
+                val nsfw = nsfwUrls()
+                animes = animes.filter { it.url in nsfw }
+            }
+        }
 
-        latestAnimesCache = animes
-        return AnimesPage(animes, false)
+        return AnimesPage(animes, document.selectFirst("a.sig[href*=\"p=${page + 1}\"]") != null)
     }
 
-    // Cada tarjeta tiene dos <a class="uk-position-cover">: una al episodio y otra a la
-    // serie. Nos interesa la de la serie para el listado de "Recientes".
-    private fun latestAnimeFromElement(element: Element): SAnime? {
-        val animeAnchor = element.select("a.uk-position-cover")
-            .firstOrNull { !it.attr("href").contains("watch=1") }
-        val animeUrl = animeAnchor?.attr("href")?.removePrefix(baseUrl).orEmpty()
-        if (animeUrl.isBlank()) return null
+    private fun latestFromElement(element: Element): SAnime? {
+        val link = element.selectFirst("a.rc-tit") ?: return null
         return SAnime.create().apply {
-            url = animeUrl
-            thumbnail_url = element.selectFirst("img")?.attr("src")
-            title = element.selectFirst("h5.uk-panel-title")?.text()?.trim() ?: ""
+            url = link.attr("abs:href").toRelative()
+            title = link.text()
+            thumbnail_url = element.selectFirst("a.rc-poster img")?.attr("abs:src")
         }
     }
 
-    // =============================== Search ===============================
+    // ============================== NSFW ==============================
 
-    // Cachés de las opciones de año/género leídas del <select> real de la web, separadas
-    // por tipo de contenido porque /series y /movies tienen listas distintas. Se cargan en
-    // segundo plano (ver init{}) sin bloquear ninguna pantalla.
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Las tarjetas no indican si una serie es +18: hay que pedir la lista del género aparte
+    private var nsfwCache: Set<String>? = null
 
-    private data class FilterOptions(
-        val genres: List<Pair<String, String>>,
-        val years: List<Pair<String, String>>,
-    )
-
-    private enum class FiltersState { NOT_FETCHED, FETCHING, FETCHED }
-
-    private var seriesFilterOptions: FilterOptions? = null
-    private var seriesFiltersState = FiltersState.NOT_FETCHED
-    private var seriesFetchAttempts = 0
-
-    private var moviesFilterOptions: FilterOptions? = null
-    private var moviesFiltersState = FiltersState.NOT_FETCHED
-    private var moviesFetchAttempts = 0
-
-    init {
-        fetchFilterOptions(isMovie = false)
+    private suspend fun nsfwUrls(): Set<String> = nsfwCache ?: run {
+        val urls = mutableSetOf<String>()
+        var page = 1
+        do {
+            val url = "$baseUrl/series/?categoria=todo&genero=$NSFW_GENRE&page=$page"
+            val found = parseCards(client.get(url, headers).useAsJsoup()).map { it.url }
+            val added = urls.addAll(found)
+            page++
+        } while (added && found.size >= PAGE_SIZE)
+        urls.also { nsfwCache = it }
     }
 
-    // Lanza en segundo plano la carga de género/año para el tipo indicado, si todavía no
-    // se cargó y no se agotaron los reintentos. Es seguro llamarla más de una vez.
-    private fun fetchFilterOptions(isMovie: Boolean) {
-        val currentState = if (isMovie) moviesFiltersState else seriesFiltersState
-        val attempts = if (isMovie) moviesFetchAttempts else seriesFetchAttempts
-        if (currentState != FiltersState.NOT_FETCHED || attempts >= 3) return
-
-        if (isMovie) {
-            moviesFiltersState = FiltersState.FETCHING
-            moviesFetchAttempts++
-        } else {
-            seriesFiltersState = FiltersState.FETCHING
-            seriesFetchAttempts++
-        }
-
-        scope.launch {
-            try {
-                val path = if (isMovie) "movies" else "series"
-                val document = client.get("$baseUrl/$path", headers).useAsJsoup()
-
-                fun parseSelectOptions(selectName: String): List<Pair<String, String>> {
-                    val select = document.selectFirst("select[name=$selectName]") ?: return emptyList()
-                    return select.select("option[value]")
-                        .filter { it.attr("value").isNotBlank() }
-                        .map { it.text().trim() to it.attr("value") }
-                }
-
-                val options = FilterOptions(
-                    genres = parseSelectOptions("genre"),
-                    years = parseSelectOptions("year"),
-                )
-
-                if (isMovie) {
-                    moviesFilterOptions = options
-                    moviesFiltersState = FiltersState.FETCHED
-                } else {
-                    seriesFilterOptions = options
-                    seriesFiltersState = FiltersState.FETCHED
-                }
-            } catch (_: Exception) {
-                if (isMovie) moviesFiltersState = FiltersState.NOT_FETCHED else seriesFiltersState = FiltersState.NOT_FETCHED
-            }
-        }
+    private suspend fun hideNsfw(animes: List<SAnime>): List<SAnime> {
+        val nsfw = nsfwUrls()
+        return animes.filterNot { it.url in nsfw }
     }
 
-    // Trae TODOS los resultados de un tipo (series o movies), recorriendo todas sus
-    // páginas de una vez en orden de más nuevo a más viejo. Se usa solo para "Tipo = Todos",
-    // donde no tiene sentido paginar dos catálogos con conteos independientes a la vez.
-    private suspend fun fetchAllResults(isMovie: Boolean, query: String, genreValue: String?, yearValue: String?): List<SAnime> {
-        val path = if (isMovie) "movies" else "series"
-        fun buildUrl(realPage: Int): String = "$baseUrl/$path".toHttpUrl().newBuilder().apply {
-            if (query.isNotBlank()) addQueryParameter("title", query)
-            genreValue?.takeIf { it.isNotBlank() }?.let { addQueryParameter("genre", it) }
-            yearValue?.takeIf { it.isNotBlank() }?.let { addQueryParameter("year", it) }
-            addQueryParameter("p", realPage.toString())
-        }.build().toString()
-
-        val firstDocument = getDocumentWithRetry(buildUrl(1))
-        val totalPages = parseLastPageNumber(firstDocument)
-
-        val result = mutableListOf<SAnime>()
-        for (realPage in totalPages downTo 1) {
-            val document = if (realPage == 1) firstDocument else getDocumentWithRetry(buildUrl(realPage))
-            result += parseAnimeList(document).reversed()
-        }
-        return result
-    }
-
-    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
-        val typeFilter = filters.firstInstanceOrNull<TypeFilter>()
-        val typeValue = typeFilter?.toUriPart() ?: "all"
-
-        val genreValue = filters.firstInstanceOrNull<GenreFilter>()?.toUriPart()
-        val yearValue = filters.firstInstanceOrNull<YearFilter>()?.toUriPart()
-        val hasActiveFilters = query.isNotBlank() || !genreValue.isNullOrBlank() || !yearValue.isNullOrBlank()
-
-        // Dispara en segundo plano la carga de género/año de Películas, por si el usuario
-        // cambió el Tipo y aún no se cargaron sus opciones. Las de Series ya se disparan
-        // siempre desde init{}.
-        if (typeValue == "movies" || typeValue == "all") fetchFilterOptions(isMovie = true)
-
-        // Sin filtros, sin búsqueda y con Tipo = Series: es el catálogo "populares", así que
-        // reutilizamos su misma lógica de orden invertido y caché.
-        if (!hasActiveFilters && typeValue == "series") {
-            return getPopularAnime(page)
-        }
-
-        // Tipo = Todos, sin búsqueda ni filtro: paginamos Series en el orden natural del
-        // sitio y, en la primera página, agregamos también todas las películas existentes.
-        if (typeValue == "all" && !hasActiveFilters) {
-            val seriesDocument = getDocumentWithRetry("$baseUrl/series?p=$page")
-            val seriesResults = parseAnimeList(seriesDocument)
-            val seriesTotalPages = parseLastPageNumber(seriesDocument)
-            val hasNext = page < seriesTotalPages
-
-            if (page == 1) {
-                val movieResults = fetchAllResults(isMovie = true, query = "", genreValue = null, yearValue = null)
-                return AnimesPage(seriesResults + movieResults, hasNext)
-            }
-            return AnimesPage(seriesResults, hasNext)
-        }
-
-        // Tipo = Todos, con búsqueda/filtro activo: traemos series y películas completas
-        // para esa búsqueda y las combinamos en una sola lista, sin paginación real.
-        if (typeValue == "all") {
-            if (page > 1) return AnimesPage(emptyList(), false)
-            val seriesResults = fetchAllResults(isMovie = false, query, genreValue, yearValue)
-            val movieResults = fetchAllResults(isMovie = true, query, genreValue, yearValue)
-            return AnimesPage(seriesResults + movieResults, false)
-        }
-
-        val isMovie = typeValue == "movies"
-        val path = if (isMovie) "movies" else "series"
-
-        fun buildUrl(realPage: Int): String = "$baseUrl/$path".toHttpUrl().newBuilder().apply {
-            if (query.isNotBlank()) addQueryParameter("title", query)
-            genreValue?.takeIf { it.isNotBlank() }?.let { addQueryParameter("genre", it) }
-            yearValue?.takeIf { it.isNotBlank() }?.let { addQueryParameter("year", it) }
-            addQueryParameter("p", realPage.toString())
-        }.build().toString()
-
-        // Con filtros/búsqueda activos, el sitio también pagina de más antiguo a más
-        // reciente, así que aplicamos el mismo criterio de total de páginas invertido.
-        val firstDocument = getDocumentWithRetry(buildUrl(1))
-        val totalPages = parseLastPageNumber(firstDocument)
-
-        val realPage = totalPages - page + 1
-        if (realPage < 1) return AnimesPage(emptyList(), false)
-
-        val document = if (realPage == 1) {
-            firstDocument
-        } else {
-            getDocumentWithRetry(buildUrl(realPage))
-        }
-
-        val animes = parseAnimeList(document).reversed()
-
-        val hasNext = page < totalPages
-        return AnimesPage(animes, hasNext)
-    }
-
-    // ======================= Anime Details / Episodes =====================
+    // ============================== Detalles y episodios ==============================
 
     override suspend fun fetchAnimeUpdate(
         anime: SAnime,
@@ -341,160 +149,215 @@ abstract class WingZeroPlus :
         fetchDetails: Boolean,
         fetchEpisodes: Boolean,
     ): SAnimeUpdate {
-        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
-
-        val isMovie = anime.url.contains("/movie/")
-
-        // Las películas no tienen lista de episodios: si solo se piden episodios no hace
-        // falta descargar la ficha.
-        if (!fetchDetails && isMovie) return SAnimeUpdate(anime, movieEpisodes(anime))
-
-        val response = client.get(getAnimeUrl(anime), headers)
-        // La URL de la serie es .../serie/7/claymore y el episodio tiene href relativo
-        // "single-serie?watch=1&episode=106"; la URL absoluta correcta reemplaza el slug
-        // por ese href: .../serie/7/single-serie?watch=1&episode=106
-        val serieBaseUrl = response.request.url.toString()
-            .substringBeforeLast("/") // quita el slug, deja .../serie/7
-        val document = response.useAsJsoup()
+        val document = client.get(baseUrl + anime.url, headers).useAsJsoup()
 
         return SAnimeUpdate(
-            anime = if (fetchDetails) applyDetails(anime, document) else anime,
-            episodes = when {
-                !fetchEpisodes -> episodes
-                isMovie -> movieEpisodes(anime)
-                else -> parseEpisodes(document, serieBaseUrl)
-            },
+            anime = if (fetchDetails) parseDetails(document, anime) else anime,
+            episodes = if (fetchEpisodes) parseEpisodes(document, anime.url) else episodes,
         )
     }
 
-    private fun applyDetails(anime: SAnime, document: Document): SAnime = anime.apply {
-        title = document.selectFirst("h2.uk-text-contrast.uk-text-bold")?.text() ?: ""
-        thumbnail_url = document.selectFirst("div.media-cover img")?.attr("src")
-        description = document.selectFirst("p.uk-text-muted.uk-h4")?.text()
-        status = SAnime.COMPLETED
+    private fun parseDetails(document: Document, anime: SAnime): SAnime = SAnime.create().apply {
+        url = anime.url
+        title = document.selectFirst("h1")?.text() ?: anime.title
+        thumbnail_url = anime.thumbnail_url ?: document.selectFirst("meta[property=og:image]")?.attr("content")
+        genre = document.select("div.genre-tags span.genre-tag").joinToString { it.text() }
 
-        document.select("dl.uk-description-list-horizontal dt").forEach { dt ->
-            val dd = dt.nextElementSibling() ?: return@forEach
+        // Las etiquetas sin clase "acc" son: año, estudio y fansub
+        val pills = document.select("span.sz-pill:not(.acc)").map { it.text() }
+        author = pills.firstOrNull { it.toIntOrNull() == null && !it.startsWith("Sub ·") }
+
+        artist = pills.firstOrNull { it.startsWith("Sub ·") }?.substringAfter("· ")
+
+        status = document.selectFirst("span.status-badge").let {
             when {
-                dt.text().contains("Géneros") ->
-                    genre = dd.select("li").joinToString(", ") { it.text() }
-                dt.text().contains("Estudios") ->
-                    author = dd.select("li").joinToString(", ") { it.text() }
+                it == null -> SAnime.UNKNOWN
+                it.hasClass("status-en_emision") -> SAnime.ONGOING
+                it.hasClass("status-finalizada") -> SAnime.COMPLETED
+                else -> SAnime.UNKNOWN
             }
         }
+
+        description = listOfNotNull(
+            document.selectFirst("p.serie-sinopsis")?.text(),
+            document.selectFirst("div.alt-title")?.text()?.let { "Título original: $it" },
+        ).joinToString("\n\n")
     }
 
-    // Las películas son un solo "episodio" que apunta a single-movie?watch=1 dentro de la
-    // misma URL de la película.
-    private fun movieEpisodes(anime: SAnime): List<SEpisode> = listOf(
-        SEpisode.create().apply {
-            name = "Película"
-            url = "${getAnimeUrl(anime)}/single-movie?watch=1"
-            episode_number = 1F
-        },
-    )
+    private fun episodesFrom(document: Document): List<EpisodeDto> {
+        val script = document.selectFirst("script:containsData(const episodios =)")?.data() ?: return emptyList()
+        return script.substringAfter("const episodios = ")
+            .substringBefore("\n")
+            .trim()
+            .removeSuffix(";")
+            .parseAs<List<EpisodeDto>>()
+    }
 
-    private fun parseEpisodes(document: Document, serieBaseUrl: String): List<SEpisode> {
-        val episodes = document.select("div#episodes div.episodes").map { element ->
-            val rawName = element.selectFirst("dt")?.text()?.trim() ?: "Episodio"
-            val display = FilenameUtils.buildEpisodeDisplay(rawName, showFilename)
-            val relUrl = element.selectFirst("a.uk-position-cover")?.attr("href") ?: ""
+    private fun parseEpisodes(document: Document, animeUrl: String): List<SEpisode> {
+        val isMovie = document.selectFirst("span.sz-pill.acc")?.text() == "Película"
+        val list = episodesFrom(document).filter { it.playable().isNotEmpty() }
+
+        return list.map { dto ->
+            val number = dto.num.formatNumber()
+            val base = when {
+                isMovie && list.size == 1 -> "Película"
+                dto.etq != null -> dto.etq
+                dto.numFin != null -> "Episodio $number-${dto.numFin.formatNumber()}"
+                else -> "Episodio $number"
+            }
+            val extra = dto.titulo?.trim()?.takeUnless { it.isEmpty() || GENERIC_TITLE_REGEX.matches(it) || it == base }
+
             SEpisode.create().apply {
-                name = display.name
-                url = if (relUrl.isNotBlank()) "$serieBaseUrl/$relUrl" else relUrl
-                episode_number = display.episodeNumber
+                url = "$animeUrl?ep=$number&id=${dto.id}"
+                name = if (extra != null) "$base - $extra" else base
+                episode_number = dto.num
+                date_upload = dto.playable().maxOf { dateFormat.tryParse(it.subido) }
+                scanlator = dto.playable().mapNotNull { it.grupo }.joinToString()
             }
-        }
-        return episodes.reversed()
+        }.reversed()
     }
 
-    // ============================== Hosters ===============================
+    private fun Float.formatNumber(): String = toString().removeSuffix(".0")
+
+    // ============================== Videos ==============================
 
     override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
-        val epUrl = episode.url.ifBlank {
-            throw Exception("URL del episodio no encontrada.")
+        val id = episode.url.substringAfter("&id=").toInt()
+        val document = client.get(baseUrl + episode.url.substringBefore("?"), headers).useAsJsoup()
+        val dto = episodesFrom(document).firstOrNull { it.id == id } ?: return emptyList()
+
+        // Un video por fansub; v.php entrega el MP4 directo y admite rangos
+        return withContext(Dispatchers.IO) {
+            dto.playable().map {
+                val url = "$baseUrl/wzc/v.php?archivo_id=${it.archivoId}"
+                // MP4 mal intercalado: se sirve reordenado desde el servidor local
+                val local = if (preferences.isMp4FixEnabled) Mp4FixProxy.register(client, url, headers) else null
+                val title = it.grupo ?: "Wing Zero Network"
+                Video(
+                    videoUrl = local ?: url,
+                    videoTitle = if (local == null) title else "Reordenado - $title",
+                    headers = headers,
+                )
+            }.toHosterList()
         }
-        val doc = client.get(epUrl, headers).useAsJsoup()
-
-        val fileId = doc.select("a[download]")
-            .map { it.attr("href") }
-            .firstOrNull { it.contains("drive") && it.contains("id=") }
-            ?.substringAfter("id=")?.substringBefore("&")
-            ?: doc.selectFirst("iframe[src*='drive.google.com/file/d/']")
-                ?.attr("src")
-                ?.substringAfter("/file/d/")
-                ?.substringBefore("/")
-            ?: throw Exception("No se encontró enlace de Google Drive para este episodio.")
-
-        return gdExtractor.videosFromUrl(fileId).toHosterList()
     }
 
-    // ============================== Filters ===============================
+    // ============================== Filtros ==============================
 
-    // Género y Año se cargan dinámicamente desde el <select> real de /series o /movies
-    // (ver fetchFilterOptions), así que si el sitio agrega opciones nuevas aparecen solas.
-    // La carga para "series" se dispara desde init{}; si todavía no terminó (o el usuario
-    // cambió a Películas), se muestra un aviso para reintentar con "Restablecer".
-    override fun getFilterList(): AnimeFilterList {
-        fetchFilterOptions(isMovie = false)
+    override fun getFilterList() = AnimeFilterList(
+        CategoryFilter(),
+        TypeFilter(),
+        GenreFilter(),
+        StatusFilter(),
+        OrderFilter(),
+    )
 
-        val genreOptions = seriesFilterOptions?.genres ?: emptyList()
-        val yearOptions = seriesFilterOptions?.years ?: emptyList()
+    private open class SelectFilter(
+        name: String,
+        private val options: List<Pair<String, String?>>,
+        state: Int = 0,
+    ) : AnimeFilter.Select<String>(name, options.map { it.first }.toTypedArray(), state) {
+        fun value(): String? = options[state].second
+    }
 
-        val filters = mutableListOf<AnimeFilter<*>>(
-            TypeFilter(),
-            AnimeFilter.Header("Los filtros no funcionan junto con búsqueda de texto"),
+    private class CategoryFilter :
+        SelectFilter(
+            "Categoría",
+            listOf("Todo" to "todo", "Anime" to "anime", "Dorama" to "dorama"),
         )
-
-        if (seriesFilterOptions == null) {
-            filters.add(AnimeFilter.Header("Presione 'Restablecer' para intentar cargar Género/Año"))
-        } else {
-            filters.add(GenreFilter(genreOptions))
-            filters.add(YearFilter(yearOptions))
-        }
-
-        return AnimeFilterList(filters)
-    }
 
     private class TypeFilter :
-        UriPartFilter(
-            "Tipo de contenido",
-            arrayOf(
-                Pair("Todos", "all"),
-                Pair("Series", "series"),
-                Pair("Películas", "movies"),
-            ),
+        SelectFilter(
+            "Tipo",
+            listOf("Todos" to null, "Serie" to "serie", "Película" to "pelicula", "OVA" to "ova", "Especial" to "especial"),
         )
 
-    private class GenreFilter(dynamicOptions: List<Pair<String, String>>) :
-        UriPartFilter(
+    private class GenreFilter :
+        SelectFilter(
             "Género",
-            (listOf(Pair("Todos", "")) + dynamicOptions).toTypedArray(),
+            listOf<Pair<String, String?>>("Todos" to null) + GENRES.map { it to it },
         )
 
-    private class YearFilter(dynamicOptions: List<Pair<String, String>>) :
-        UriPartFilter(
-            "Año",
-            // Más reciente primero, más antiguo al final.
-            (listOf(Pair("Todos", "")) + dynamicOptions.sortedByDescending { it.first.toIntOrNull() ?: 0 })
-                .toTypedArray(),
+    private class StatusFilter :
+        SelectFilter(
+            "Estado",
+            listOf("Todos" to null, "En emisión" to "en_emision", "Finalizada" to "finalizada"),
         )
 
-    open class UriPartFilter(
-        displayName: String,
-        private val vals: Array<Pair<String, String>>,
-    ) : AnimeFilter.Select<String>(displayName, vals.map { it.first }.toTypedArray()) {
-        fun toUriPart() = vals[state].second
-    }
+    private class OrderFilter(state: Int = 0) :
+        SelectFilter(
+            "Orden",
+            listOf(
+                "A → Z" to "titulo",
+                "Lo más recomendado" to "recomendado",
+                "Mejor puntuación" to "puntuacion",
+                "Más recientes (año)" to "anio",
+                "Últimas agregadas" to "reciente",
+            ),
+            state,
+        )
 
-    // ============================ Preferencias ===============================
+    // ============================== Preferencias ==============================
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        screen.addSwitchPreference(
-            key = WingZeroPlusPreferences.PREF_SHOW_FILENAME,
-            default = false,
-            title = "Mostrar nombre del archivo",
-            summary = "Activado: muestra el nombre real del episodio.\nDesactivado: muestra \"Episodio 1\", \"Episodio 2\"…",
+        screen.addListPreference(
+            key = WingZeroPlusPreferences.PREF_NSFW_MODE,
+            title = "Contenido +18",
+            summary = "%s",
+            entries = listOf("Mostrar todo", "Solo SFW", "Solo NSFW"),
+            entryValues = listOf(
+                WingZeroPlusPreferences.NSFW_ALL,
+                WingZeroPlusPreferences.NSFW_HIDE,
+                WingZeroPlusPreferences.NSFW_ONLY,
+            ),
+            default = WingZeroPlusPreferences.NSFW_HIDE,
+        )
+
+        screen.addMp4FixPreference()
+    }
+
+    // ============================== Modelos ==============================
+
+    @Serializable
+    private data class EpisodeDto(
+        val id: Int,
+        val num: Float,
+        val numFin: Float? = null,
+        val titulo: String? = null,
+        val etq: String? = null,
+        val versiones: List<VersionDto> = emptyList(),
+    ) {
+        fun playable() = versiones.filter { it.archivoId != null }
+    }
+
+    @Serializable
+    private data class VersionDto(
+        val archivoId: Int? = null,
+        val grupo: String? = null,
+        val subido: String? = null,
+    )
+
+    private val dateFormat by lazy {
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
+    }
+
+    companion object {
+        private const val PAGE_SIZE = 24
+        private const val NSFW_GENRE = "Hentai"
+        private const val DEFAULT_POPULAR_ORDER = 1
+        private val GENERIC_TITLE_REGEX = Regex("""(episodio|cap[ií]tulo)\s*\d+""", RegexOption.IGNORE_CASE)
+
+        private val GENRES = listOf(
+            "Acción", "Actuación", "Animación", "Antropomórfico", "Artes marciales", "Aventura",
+            "Ciencia ficción", "Cine De Samuráis", "Comedia", "Comedia Dramática", "Comedia Fantástica",
+            "Comedia Romántica", "Cosplay", "Crianza", "Crimen", "Cyberpunk", "Demonios", "Deportes",
+            "Drama", "Ecchi", "Economía", "Entretenimiento", "Escolar", "Espacial", "Espionaje", "Fantasía",
+            "Fantasía Aventura", "Fantasía Oscura", "Fútbol De Sala", "Gore", "Gourmet", "Harem", "Hentai",
+            "Histórico", "Isekai", "Josei", "Juegos", "Laboral", "Magia", "Magical Girl", "Mayordomos",
+            "Mecha", "Militar", "Misterio", "Mitología", "Monstruos", "Música", "Ninjas", "Parodia",
+            "Política", "Post-Apocalíptico", "Psicológico", "Recuentos de la vida", "Reencarnación",
+            "Romance", "Samurái", "Seinen", "Shōjo", "Shōnen", "Sobrenatural", "Superpoderes", "Survival",
+            "Suspenso", "Terror", "Vampiros", "Vanguardia", "Viajes en el tiempo", "Zombies",
         )
     }
 }

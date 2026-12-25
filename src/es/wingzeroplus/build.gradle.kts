@@ -5,18 +5,17 @@ plugins {
 }
 
 yuzono {
-    name = "Wing Zero Plus"
-    versionCode = 20
-    contentWarning = ContentWarning.SAFE
+    name = "Wing Zero Network"
+    versionCode = 21
+    contentWarning = ContentWarning.MIXED
     libVersion = "16"
 
     source {
         lang = "es"
-        baseUrl = "https://plus.wing-zero-network.org"
+        baseUrl = "https://wing-zero-network.org/v2"
     }
 }
 
 dependencies {
-    implementation(project(":lib:googledriveextractor"))
-    implementation(project(":lib:filenameutils"))
+    implementation(project(":lib:mp4fixproxy"))
 }

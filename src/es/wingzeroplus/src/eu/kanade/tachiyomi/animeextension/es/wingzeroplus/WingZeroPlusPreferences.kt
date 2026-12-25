@@ -4,8 +4,10 @@ import android.content.SharedPreferences
 
 object WingZeroPlusPreferences {
 
-    const val PREF_SHOW_FILENAME = "show_filename"
-    private const val PREF_SHOW_FILENAME_DEFAULT = false
+    const val PREF_NSFW_MODE = "nsfw_mode"
+    const val NSFW_ALL = "all"
+    const val NSFW_HIDE = "sfw"
+    const val NSFW_ONLY = "nsfw"
 
-    fun showFilename(prefs: SharedPreferences): Boolean = prefs.getBoolean(PREF_SHOW_FILENAME, PREF_SHOW_FILENAME_DEFAULT)
+    fun nsfwMode(prefs: SharedPreferences): String = prefs.getString(PREF_NSFW_MODE, NSFW_HIDE) ?: NSFW_HIDE
 }
