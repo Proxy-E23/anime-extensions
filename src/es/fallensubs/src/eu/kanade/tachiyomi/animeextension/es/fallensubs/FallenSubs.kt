@@ -330,6 +330,8 @@ abstract class FallenSubs :
         val isMovie = tipoValue?.contains("movie", ignoreCase = true) == true ||
             tipoValue?.contains("película", ignoreCase = true) == true ||
             tipoValue?.contains("pelicula", ignoreCase = true) == true
+        // Tipo de la ficha que sirve como nombre; null si es una serie u otro valor.
+        val tipoEtiqueta = tipoValue?.takeIf { TIPO_NOMBRE_REGEX.matches(it) }
 
         // Se recolectan primero todos los items crudos (con su quality de
         // columna), porque sortBySeasonAndEpisodeDescending necesita la
@@ -393,7 +395,7 @@ abstract class FallenSubs :
                     // serie si se pudo determinar, o "Extra" como último
                     // recurso genérico (más claro para el usuario que "Batch").
                     isMovie -> "Película"
-                    else -> "Extra"
+                    else -> tipoEtiqueta ?: "Extra"
                 }
                 val dataCells = if (!hasRowLabelColumn && firstCellText.isNotBlank() && cells.size > qualityNames.size) {
                     cells.drop(1)
@@ -452,10 +454,14 @@ abstract class FallenSubs :
             }
         }
 
-        return FilenameUtils.sortBySeasonAndEpisodeDescending(rawEntries, { it.rawName }, showFilename)
+        val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(rawEntries, { it.rawName }, showFilename)
+        // Solo si hay un único archivo sin clasificar se le pone el tipo de la ficha.
+        val label = tipoEtiqueta?.takeIf { !showFilename && sorted.count { it.display.isUnknown } == 1 }
+
+        return sorted
             .map { seasoned ->
                 SEpisode.create().apply {
-                    name = if (showFilename) "${seasoned.display.name} [${seasoned.item.quality}]" else seasoned.display.name
+                    name = if (showFilename) "${seasoned.display.name} [${seasoned.item.quality}]" else label?.takeIf { seasoned.display.isUnknown } ?: seasoned.display.name
                     url = seasoned.item.url
                     episode_number = seasoned.display.episodeNumber
                 }
@@ -558,6 +564,7 @@ abstract class FallenSubs :
 
         // "Tipo: Movie", "Tipo: Serie de TV" -- corta en el siguiente campo
         // conocido de la ficha ("Episodios:") o fin de texto.
+        private val TIPO_NOMBRE_REGEX = Regex("""(?i)(movie|pel[ií]cula|ova|ona|especial|special)s?""")
         private val TIPO_REGEX = Regex("""Tipo:\s*(.+?)(?=\s*(?:Episodios|A[ñn]o|Estudio|G[eé]nero):|$)""", RegexOption.IGNORE_CASE)
         private val RESOLUTION_REGEX = Regex("""(\d{3,4})p?""")
         private val BITDEPTH_REGEX = Regex("""(\d{1,2})\s*bits?""", RegexOption.IGNORE_CASE)
