@@ -171,8 +171,8 @@ jobs:
         background: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: Proxy-E23/A-Repo
-          ref: ${{ github.base_ref == 'master' && 'repo' || 'beta-repo' }}
+          repository: Proxy-E23/extensions
+          ref: ${{ github.base_ref == 'master' && 'anime' || 'anime-beta' }}
           path: repo
           fetch-depth: 0
           persist-credentials: false

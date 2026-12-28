@@ -219,9 +219,9 @@ jobs:
         background: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: Proxy-E23/A-Repo
+          repository: Proxy-E23/extensions
           token: ${{ secrets.BOT_PAT }}
-          ref: ${{ github.ref_name == 'master' && 'repo' || 'beta-repo' }}
+          ref: ${{ github.ref_name == 'master' && 'anime' || 'anime-beta' }}
           path: repo
           fetch-depth: 0
           persist-credentials: true

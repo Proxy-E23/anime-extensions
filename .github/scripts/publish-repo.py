@@ -33,10 +33,10 @@ REPO_ICON_DIR = REPO_DIR / "icon"
 REPO_APK_DIR.mkdir(parents=True, exist_ok=True)
 REPO_ICON_DIR.mkdir(parents=True, exist_ok=True)
 
-# Repositorio propio: master publica en la rama `repo` y cualquier otra rama (beta) en `beta-repo`.
-REPO_BRANCH = "repo" if os.environ.get("GITHUB_REF_NAME", "master") == "master" else "beta-repo"
-APK_BASE_URL = f"https://cdn.jsdelivr.net/gh/Proxy-E23/A-Repo@{REPO_BRANCH}/apk"
-ICON_BASE_URL = f"https://cdn.jsdelivr.net/gh/Proxy-E23/A-Repo@{REPO_BRANCH}/icon"
+# Repositorio propio: master publica en la rama `anime` y cualquier otra rama (beta) en `anime-beta`.
+REPO_BRANCH = "anime" if os.environ.get("GITHUB_REF_NAME", "master") == "master" else "anime-beta"
+APK_BASE_URL = f"https://cdn.jsdelivr.net/gh/Proxy-E23/extensions@{REPO_BRANCH}/apk"
+ICON_BASE_URL = f"https://cdn.jsdelivr.net/gh/Proxy-E23/extensions@{REPO_BRANCH}/icon"
 
 # Los metadatos del repositorio viven en repo.json, en la raíz del código fuente.
 META = json.loads(Path(__file__).resolve().parents[2].joinpath("repo.json").read_text(encoding="utf-8"))["meta"]
