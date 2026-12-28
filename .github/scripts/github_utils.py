@@ -1,7 +1,7 @@
 import subprocess
 import time
 
-REPO_NAME = "Proxy-E23/A-Repo"
+REPO_NAME = "Proxy-E23/extensions"
 RETRY_ATTEMPTS = 4
 RETRY_BASE_DELAY = 60
 
