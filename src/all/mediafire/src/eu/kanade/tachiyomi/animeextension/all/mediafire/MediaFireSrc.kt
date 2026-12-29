@@ -1,6 +1,10 @@
 package eu.kanade.tachiyomi.animeextension.all.mediafire
 
+import android.app.Application
 import android.content.SharedPreferences
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.MultiSelectListPreference
@@ -47,6 +51,8 @@ import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -88,14 +94,27 @@ abstract class MediaFireSrc :
         return ext in listOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "flv", "wmv", "ts", "m2ts")
     }
 
+    private val rangeCommand = Regex("""(.+?)::(todo|\d+-\d+(?:\s*,\s*\d+-\d+)*)""", RegexOption.IGNORE_CASE)
+    private val extractCommand = Regex("""(.+?)::extraer(?:::([\d,\s]+))?""", RegexOption.IGNORE_CASE)
+    private val tagsRegex = Regex("""\[[^\]]*]|\([^)]*\)""")
+    private val episodeLabel = Regex("""^Episodio (\d+)(?![\d.])""")
+
+    private val groups by lazy {
+        MediaFireGroups(extractor, GroupStore(preferences), ::isVideo) { resolveFileName(it.quickkey, it.filename) }
+    }
+
     // ── Expansión recursiva ───────────────────────────────────────────────────
 
     private val missingText = "Esta carpeta fue eliminada o el link ya no es válido."
 
-    private fun linkKey(url: String): String? = when (val link = extractor.parseLink(url)) {
-        is MediaFireLink.File -> link.quickkey
-        is MediaFireLink.Folder -> link.key
-        null -> null
+    private fun linkKey(url: String): String? = if (GroupRef.idOf(url) != null) {
+        url
+    } else {
+        when (val link = extractor.parseLink(url)) {
+            is MediaFireLink.File -> link.quickkey
+            is MediaFireLink.Folder -> link.key
+            null -> null
+        }
     }
 
     // El ID sale del tipo y la clave de MediaFire, sin el nombre: renombrar no lo cambia.
@@ -106,12 +125,13 @@ abstract class MediaFireSrc :
             is AnimeUrlRef.RootFolder -> "folder::${linkKey(ref.entryUrl)}"
             is AnimeUrlRef.ExpandedFile -> "file::${ref.quickkey}"
             is AnimeUrlRef.ExpandedFolder -> "folder::${ref.key}"
+            is AnimeUrlRef.Group -> "group::${ref.id}"
         },
     )
 
     /** true si el anime representa el enlace completo y no una parte de él. */
     private fun isWholeLink(entry: MediaFirePreferences.Entry, url: String): Boolean = when (val ref = parseAnimeUrl(url)) {
-        is AnimeUrlRef.RootFile, is AnimeUrlRef.RootFolder -> true
+        is AnimeUrlRef.RootFile, is AnimeUrlRef.RootFolder, is AnimeUrlRef.Group -> true
         is AnimeUrlRef.ExpandedFolder -> ref.key == linkKey(entry.url)
         else -> false
     }
@@ -138,6 +158,7 @@ abstract class MediaFireSrc :
             is AnimeUrlRef.RootFile -> linkKey(ref.entryUrl)
             is AnimeUrlRef.RootFolder -> linkKey(ref.entryUrl)
             is AnimeUrlRef.ExpandedFolder -> ref.key
+            is AnimeUrlRef.Group -> GroupRef.urlOf(ref.id)
             else -> null
         }
         return MediaFirePreferences.getEntries(preferences).firstOrNull { linkKey(it.url) == rootKey }
@@ -253,7 +274,18 @@ abstract class MediaFireSrc :
     // ── Catálogo ──────────────────────────────────────────────────────────────
 
     /** Animes (título propio y URL) que salen de un enlace; null si la carpeta ya no existe. */
-    private fun listAnimes(entry: MediaFirePreferences.Entry, link: MediaFireLink): List<MediaFirePreferences.CachedAnime>? = when (link) {
+    private fun listAnimes(entry: MediaFirePreferences.Entry): List<MediaFirePreferences.CachedAnime>? = GroupRef.idOf(entry.url)
+        ?.let { listGroup(entry, it) }
+        ?: extractor.parseLink(entry.url)?.let { listLink(entry, it) }
+
+    /** Un grupo es un solo anime; null si ninguno de sus enlaces tiene videos. */
+    private fun listGroup(entry: MediaFirePreferences.Entry, id: String): List<MediaFirePreferences.CachedAnime>? {
+        val names = groups.files(id).map { it.file.filename }
+        if (names.isEmpty()) return null
+        return listOf(MediaFirePreferences.CachedAnime(entry.name, entry.url, FansubUtils.detect(names)))
+    }
+
+    private fun listLink(entry: MediaFirePreferences.Entry, link: MediaFireLink): List<MediaFirePreferences.CachedAnime>? = when (link) {
         is MediaFireLink.File -> {
             rememberSourceName(link.quickkey) { link.filename }
             listOf(
@@ -278,12 +310,12 @@ abstract class MediaFireSrc :
         val results = mutableListOf<SAnime>()
 
         entries.forEach { entry ->
-            val link = extractor.parseLink(entry.url) ?: return@forEach
+            if (linkKey(entry.url) == null) return@forEach
             // El nombre forma parte de la clave porque define los títulos ("Nombre - Subcarpeta").
             val cacheKey = "${linkKey(entry.url)}::${entry.name}"
 
             val cached = diskCache[cacheKey]?.takeIf { list -> list.all { toSAnime(entry, it).status == SAnime.COMPLETED } }
-            val items = cached ?: listAnimes(entry, link)
+            val items = cached ?: listAnimes(entry)
             if (items == null) {
                 // Una carpeta caída nunca se guarda en disco.
                 results += missingAnime(entry)
@@ -297,14 +329,21 @@ abstract class MediaFireSrc :
 
         // Poda: solo quedan en disco las carpetas que siguen guardadas y completadas.
         if (newDiskCache != diskCache) MediaFirePreferences.writeCompletedCache(preferences, newDiskCache)
-        return results.filterNot(::isHidden)
+        val grouped = groupedKeys(entries)
+        val extracted = savedFileKeys()
+        return results.filterNot {
+            isHidden(it) || isGrouped(it, grouped) || (parseAnimeUrl(it.url) as? AnimeUrlRef.ExpandedFile)?.quickkey in extracted
+        }.sortedBy { it.title.lowercase() }
     }
 
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         cachedAnimes?.let { return AnimesPage(it, false) }
 
         // El extractor es bloqueante (lista carpetas y archivos): se ejecuta en IO.
-        val animes = withContext(Dispatchers.IO) { buildEntryAnimes(MediaFirePreferences.getEntries(preferences)) }
+        val animes = withContext(Dispatchers.IO) {
+            restoreDissolvedGroups()
+            buildEntryAnimes(MediaFirePreferences.getEntries(preferences))
+        }
 
         cachedAnimes = animes
         return AnimesPage(animes, false)
@@ -320,12 +359,48 @@ abstract class MediaFireSrc :
         val urlFilter = filters.firstInstanceOrNull<UrlFilter>()
         val nameFilter = filters.firstInstanceOrNull<NameFilter>()
         val statusFilter = filters.firstInstanceOrNull<StatusFilter>()
+        // "ID::extraer" muestra los archivos de una carpeta; "ID::extraer::1,5" separa esos.
+        extractCommand.matchEntire(urlFilter?.state.orEmpty().trim())?.let {
+            return AnimesPage(extractFiles(it.groupValues[1], it.groupValues[2]), false)
+        }
+        // "ID::1-12,13-24" divide un grupo por rangos de episodios; "ID::todo" quita el rango.
+        rangeCommand.matchEntire(urlFilter?.state.orEmpty().trim())?.let {
+            return AnimesPage(splitGroup(it.groupValues[1], it.groupValues[2]), false)
+        }
         // Al final de la URL se acepta ::mal, ::mal=ID, ::fs=Nombre y ::e / ::c / ::d.
         val (urlText, urlFansub) = FansubUtils.splitManual(urlFilter?.state.orEmpty())
         val suffixes = parseLineSuffixes(urlText)
         val rawUrl = suffixes.body
 
-        if (rawUrl.isNotBlank()) {
+        val grouping = filters.firstInstanceOrNull<GroupFilter>()?.state == true
+        // Con la casilla marcada y sin URL, se agrupa todo lo que coincide con la búsqueda.
+        val groupByQuery = grouping && rawUrl.isBlank() && query.isNotBlank()
+
+        if (rawUrl.isNotBlank() || groupByQuery) {
+            val manualStatus = suffixes.statusCode?.let { MediaFirePreferences.statusFromCode(it.toString()) }
+                ?: statusFilter?.manualStatus
+                ?: SAnime.UNKNOWN
+            // "Automático" busca en MyAnimeList, salvo que haya un estado escrito a mano o falte el Client ID.
+            val autoMal = MalRef.Auto.takeIf { suffixes.statusCode == null && statusFilter?.isAuto == true && malClient.isConfigured }
+            val fansub = filters.firstInstanceOrNull<FansubFilter>()?.state?.replace(":", "")?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: urlFansub?.ifBlank { null }
+
+            val parts = if (groupByQuery) {
+                matching(getPopularAnime(1).animes, query)
+                    .filterNot { parseAnimeUrl(it.url) is AnimeUrlRef.Missing }
+                    .map { "ID=${animeId(it.url)}" }
+            } else {
+                GroupStore.split(rawUrl)
+            }
+            if (grouping) {
+                val name = nameFilter?.state?.trim().orEmpty()
+                if (name.isEmpty()) throw Exception("Escribe un nombre para la agrupación")
+                val entry = MediaFirePreferences.Entry(name, "", manualStatus, suffixes.mal ?: autoMal, fansub)
+                return AnimesPage(createGroup(entry, parts), false)
+            }
+            if (parts.size > 1) throw Exception("Para unir varios enlaces marca \"Agrupar enlaces\"")
+
             val link = extractor.parseLink(rawUrl)
                 ?: throw Exception("URL de MediaFire inválida")
 
@@ -343,49 +418,371 @@ abstract class MediaFireSrc :
                     }
                 }
 
-            val manualStatus = suffixes.statusCode?.let { MediaFirePreferences.statusFromCode(it.toString()) }
-                ?: statusFilter?.manualStatus
-                ?: SAnime.UNKNOWN
-            // "Automático" busca en MyAnimeList, salvo que haya un estado escrito a mano o falte el Client ID.
-            val autoMal = MalRef.Auto.takeIf { suffixes.statusCode == null && statusFilter?.isAuto == true && malClient.isConfigured }
-            val fansub = filters.firstInstanceOrNull<FansubFilter>()?.state?.replace(":", "")?.trim()
-                ?.takeIf { it.isNotBlank() }
-                ?: urlFansub?.ifBlank { null }
             val entry = MediaFirePreferences.Entry(resolvedName, rawUrl, manualStatus, suffixes.mal ?: autoMal, fansub)
             MediaFirePreferences.addEntry(preferences, entry)
             cachedAnimes = null
 
             val result = withContext(Dispatchers.IO) {
-                listAnimes(entry, link)?.onEach { HiddenIds.unhide(preferences, animeId(it.url)) }?.onEach { preloadMal(entry, it) }?.map { toSAnime(entry, it) } ?: listOf(missingAnime(entry))
+                listAnimes(entry)?.onEach { HiddenIds.unhide(preferences, animeId(it.url)) }?.onEach { preloadMal(entry, it) }?.map { toSAnime(entry, it) } ?: listOf(missingAnime(entry))
             }
             return AnimesPage(result, false)
         }
 
         val all = getPopularAnime(page)
-        val results = if (query.isBlank()) {
-            all.animes
-        } else {
-            val id = parseEntryId(query)
-            val entries = MediaFirePreferences.getEntries(preferences).associateBy { linkKey(it.url) }
-            all.animes.filter { anime ->
-                val animeId = animeId(anime.url)
-                val rootKey = MediaFirePreferences.animeRoot(preferences, animeId).orEmpty()
-                // Título, nombre propio, nombre guardado del enlace, nombre en MediaFire o ID.
-                id == animeId || listOfNotNull(
-                    anime.title,
-                    MediaFirePreferences.animeName(preferences, animeId),
-                    entries[rootKey]?.name,
-                    preferences.getString(sourceNameKey(rootKey), null),
-                ).any { it.contains(query, ignoreCase = true) }
+        val results = if (query.isBlank()) all.animes else matching(all.animes, query)
+        return AnimesPage(results, false)
+    }
+
+    /** Coincidencias por título, nombre propio, nombre guardado del enlace, nombre en MediaFire o ID. */
+    private fun matching(animes: List<SAnime>, query: String): List<SAnime> {
+        val id = parseEntryId(query)
+        val entries = MediaFirePreferences.getEntries(preferences).associateBy { linkKey(it.url) }
+        return animes.filter { anime ->
+            val animeId = animeId(anime.url)
+            val rootKey = MediaFirePreferences.animeRoot(preferences, animeId).orEmpty()
+            id == animeId || listOfNotNull(
+                anime.title,
+                MediaFirePreferences.animeName(preferences, animeId),
+                entries[rootKey]?.name,
+                preferences.getString(sourceNameKey(rootKey), null),
+            ).any { it.contains(query, ignoreCase = true) }
+        }
+    }
+
+    /** Enlace real que representa una parte del filtro: una URL o el ID de un anime del catálogo. */
+    private fun groupLink(part: String, catalog: List<SAnime>): String {
+        val id = parseEntryId(part)
+        if (id == null) {
+            val link = extractor.parseLink(part) ?: throw Exception("URL de MediaFire inválida: $part")
+            if (link is MediaFireLink.Folder && extractor.isFolderMissing(link.key)) throw Exception("Carpeta no disponible: $part")
+            return part
+        }
+        val anime = catalog.firstOrNull { animeId(it.url) == id } ?: throw Exception("No encontré el ID $id en el catálogo")
+        return when (val ref = parseAnimeUrl(anime.url)) {
+            is AnimeUrlRef.RootFile -> ref.entryUrl
+            is AnimeUrlRef.RootFolder -> ref.entryUrl
+            is AnimeUrlRef.ExpandedFile -> "$baseUrl/file/${ref.quickkey}"
+            is AnimeUrlRef.ExpandedFolder -> "$baseUrl/folder/${ref.key}"
+            is AnimeUrlRef.Group -> GroupRef.urlOf(ref.id)
+            is AnimeUrlRef.Missing -> throw Exception("El ID $id no se puede agrupar")
+        }
+    }
+
+    /**
+     * Si entre las partes hay un grupo, el resto se suma a él. Si no, y ya existe uno con ese
+     * nombre, solo se muestra: así refrescar no crea repetidos.
+     */
+    private suspend fun createGroup(draft: MediaFirePreferences.Entry, parts: List<String>): List<SAnime> {
+        val catalog = getPopularAnime(1).animes
+        return withContext(Dispatchers.IO) {
+            val entries = MediaFirePreferences.getEntries(preferences)
+            val groupIds = parts.mapNotNull { part ->
+                val id = parseEntryId(part) ?: return@mapNotNull null
+                val anime = catalog.firstOrNull { animeId(it.url) == id } ?: return@mapNotNull null
+                (parseAnimeUrl(anime.url) as? AnimeUrlRef.Group)?.id
+            }.distinctBy { groups.store.family(it) ?: it }
+            if (groupIds.size > 1) throw Exception("No se pueden unir dos agrupaciones")
+
+            val target = entries.firstOrNull { GroupRef.idOf(it.url) != null && GroupRef.idOf(it.url) == groupIds.firstOrNull() }
+            if (target != null) {
+                addToGroup(target, parts, catalog)
+            } else {
+                entries.firstOrNull { GroupRef.idOf(it.url) != null && it.name.equals(draft.name, ignoreCase = true) }
+                    ?.let(::showGroup)
+                    ?: newGroup(draft, parts, catalog)
             }
         }
-        return AnimesPage(results, false)
+    }
+
+    private fun showGroup(entry: MediaFirePreferences.Entry): List<SAnime> = listAnimes(entry)
+        ?.onEach { preloadMal(entry, it) }
+        ?.map { toSAnime(entry, it) }
+        ?: listOf(missingAnime(entry))
+
+    private fun newGroup(draft: MediaFirePreferences.Entry, parts: List<String>, catalog: List<SAnime>): List<SAnime> {
+        val links = parts.map { groupLink(it, catalog) }.distinctBy(::linkKey)
+        if (links.size < 2) throw Exception("Una agrupación necesita al menos dos enlaces distintos")
+
+        val absorbed = savedEntries(links)
+        // Los fansubs escritos a mano solo se heredan si todos los enlaces traían uno.
+        val inherited = absorbed.mapNotNull { it.fansub }
+            .takeIf { it.size == links.size }
+            ?.distinct()?.joinToString(", ")
+
+        val id = groups.store.create(links)
+        val entry = draft.copy(url = GroupRef.urlOf(id), fansub = draft.fansub ?: inherited)
+        absorb(id, absorbed)
+        MediaFirePreferences.addEntry(preferences, entry)
+        return showGroup(entry)
+    }
+
+    private fun addToGroup(target: MediaFirePreferences.Entry, parts: List<String>, catalog: List<SAnime>): List<SAnime> {
+        val id = GroupRef.idOf(target.url) ?: return showGroup(target)
+        val current = groups.store.links(id)
+        val currentKeys = current.map(::linkKey).toSet()
+        // Los ID que ya están dentro no salen en el catálogo: se saltan.
+        val memberIds = current.mapNotNull { url ->
+            when (val link = extractor.parseLink(url)) {
+                is MediaFireLink.File -> savedEntryId("file::${link.quickkey}")
+                is MediaFireLink.Folder -> savedEntryId("folder::${link.key}")
+                null -> null
+            }
+        }.toSet()
+
+        val added = parts.filterNot { parseEntryId(it) in memberIds }
+            .map { groupLink(it, catalog) }
+            .filter { it != target.url && linkKey(it) !in currentKeys }
+            .distinctBy(::linkKey)
+        if (added.isNotEmpty()) {
+            val absorbed = savedEntries(added)
+            // Las partes de un grupo dividido comparten los enlaces.
+            familyEntries(id).forEach { entry -> GroupRef.idOf(entry.url)?.let { groups.store.setLinks(it, current + added) } }
+            absorb(id, absorbed)
+            MediaFirePreferences.clearCompletedCache(preferences)
+            toast("Grupo actualizado: entra al anime y desliza para ver los episodios nuevos")
+        }
+        return showGroup(target)
+    }
+
+    /** El grupo y sus otras partes, ordenadas por rango. */
+    private fun familyEntries(id: String): List<MediaFirePreferences.Entry> {
+        val family = groups.store.family(id) ?: id
+        return MediaFirePreferences.getEntries(preferences)
+            .filter { entry -> GroupRef.idOf(entry.url)?.let { (groups.store.family(it) ?: it) == family } == true }
+            .sortedBy { entry -> GroupRef.idOf(entry.url)?.let { groups.store.range(it)?.first } ?: 0 }
+    }
+
+    /**
+     * Con un rango, limita ese grupo. Con varios, crea una parte por rango usando los mismos
+     * enlaces; repetirlo actualiza las partes que ya existen.
+     */
+    private suspend fun splitGroup(part: String, spec: String): List<SAnime> {
+        val catalog = getPopularAnime(1).animes
+        return withContext(Dispatchers.IO) {
+            val targetId = parseEntryId(part) ?: throw Exception("Para dividir usa el ID de un grupo")
+            val ranges = if (spec.equals("todo", ignoreCase = true)) {
+                emptyList()
+            } else {
+                spec.split(',').map { it.trim().substringBefore('-').toInt()..it.trim().substringAfter('-').toInt() }
+                    .sortedBy { it.first }
+            }
+            if (ranges.any { it.isEmpty() }) throw Exception("Rango inválido: $spec")
+
+            // En una carpeta, "todo" devuelve lo que se había separado.
+            val folderKey = folderKeyOf(targetId, catalog)
+            if (ranges.isEmpty() && folderKey != null) return@withContext restoreExtracted(targetId, folderKey)
+
+            val anime = catalog.firstOrNull { animeId(it.url) == targetId }
+            val groupId = anime?.let { (parseAnimeUrl(it.url) as? AnimeUrlRef.Group)?.id }
+                // Al repetir el comando, la carpeta ya está dentro de un grupo y no sale en el catálogo.
+                ?: groupContaining(targetId)
+                ?: anime?.takeIf { ranges.isNotEmpty() }?.let { groupForSplit(it, catalog) }
+                ?: throw Exception("No encontré el ID $targetId en el catálogo")
+
+            val siblings = familyEntries(groupId)
+            val shown = if (ranges.size <= 1) {
+                groups.store.setRange(groupId, ranges.firstOrNull())
+                siblings.filter { it.url == GroupRef.urlOf(groupId) }
+            } else {
+                val base = siblings.firstOrNull() ?: throw Exception("No encontré ese grupo")
+                val family = groups.store.family(groupId) ?: groupId
+                val links = groups.store.links(groupId)
+                val parts = ranges.mapIndexed { index, range ->
+                    val entry = siblings.getOrNull(index) ?: base.copy(
+                        name = "${base.name} ${index + 1}",
+                        url = GroupRef.urlOf(groups.store.create(links)),
+                        mal = MalRef.Auto.takeIf { malClient.isConfigured },
+                    ).also { MediaFirePreferences.addEntry(preferences, it) }
+                    GroupRef.idOf(entry.url)?.let {
+                        groups.store.setRange(it, range)
+                        groups.store.setFamily(it, family)
+                    }
+                    entry
+                }
+                siblings.drop(ranges.size).forEach { MediaFirePreferences.removeEntryByLine(preferences, it.url, ::linkKey) }
+                restoreDissolvedGroups()
+                parts
+            }
+            cachedAnimes = null
+            MediaFirePreferences.clearCompletedCache(preferences)
+            toast("Rangos aplicados: entra a cada anime y desliza para actualizar")
+            shown.flatMap(::showGroup)
+        }
+    }
+
+    /** Grupo que ya tiene dentro el anime con este ID. */
+    private fun groupContaining(targetId: String): String? = MediaFirePreferences.getEntries(preferences)
+        .mapNotNull { GroupRef.idOf(it.url) }
+        .firstOrNull { id ->
+            groups.store.links(id).mapNotNull(::linkKey)
+                .any { savedEntryId("folder::$it") == targetId || savedEntryId("file::$it") == targetId }
+        }
+
+    /** Envuelve un solo anime en un grupo para poder dividirlo. */
+    private fun groupForSplit(anime: SAnime, catalog: List<SAnime>): String {
+        val link = groupLink("ID=${animeId(anime.url)}", catalog)
+        val saved = savedEntries(listOf(link)).firstOrNull()
+        val source = entryFor(anime.url)
+        val id = groups.store.create(listOf(link))
+        val entry = MediaFirePreferences.Entry(
+            saved?.name ?: anime.title,
+            GroupRef.urlOf(id),
+            source?.status ?: SAnime.UNKNOWN,
+            saved?.mal ?: MalRef.Auto.takeIf { malClient.isConfigured },
+            saved?.fansub ?: source?.fansub,
+        )
+        absorb(id, listOfNotNull(saved))
+        MediaFirePreferences.addEntry(preferences, entry)
+        return id
+    }
+
+    private fun folderKeyOf(targetId: String, catalog: List<SAnime>): String? {
+        val anime = catalog.firstOrNull { animeId(it.url) == targetId } ?: return null
+        return when (val ref = parseAnimeUrl(anime.url)) {
+            is AnimeUrlRef.RootFolder -> (extractor.parseLink(ref.entryUrl) as? MediaFireLink.Folder)?.key
+            is AnimeUrlRef.ExpandedFolder -> ref.key
+            else -> null
+        }
+    }
+
+    /** Claves de los archivos guardados sueltos: ya no se muestran dentro de sus carpetas. */
+    private fun savedFileKeys(): Set<String> = MediaFirePreferences.getEntries(preferences)
+        .mapNotNull { (extractor.parseLink(it.url) as? MediaFireLink.File)?.quickkey }
+        .toSet()
+
+    /** URL guardada del archivo suelto con este ID, para borrar su línea y no la de la carpeta. */
+    private fun savedFileUrl(input: String): String? {
+        val id = parseEntryId(input) ?: return null
+        return MediaFirePreferences.getEntries(preferences).firstOrNull { entry ->
+            val link = extractor.parseLink(entry.url) as? MediaFireLink.File
+            link != null && savedEntryId("file::${link.quickkey}") == id
+        }?.url
+    }
+
+    /**
+     * Sin números, muestra cada archivo numerado sin guardar nada. Con números, guarda esos
+     * archivos como animes aparte.
+     */
+    private suspend fun extractFiles(part: String, spec: String): List<SAnime> {
+        val catalog = getPopularAnime(1).animes
+        return withContext(Dispatchers.IO) {
+            val targetId = parseEntryId(part) ?: throw Exception("Para extraer usa el ID de una carpeta")
+            val folderKey = folderKeyOf(targetId, catalog) ?: throw Exception("El ID $targetId no es de una carpeta")
+            // La numeración incluye lo ya separado, para que no se recorra.
+            val files = groups.walk(folderKey, 0).sortedBy { it.filename.lowercase() }
+            val saved = savedFileKeys()
+            val numbers = spec.split(',').mapNotNull { it.trim().toIntOrNull() }.distinct()
+            if (numbers.isEmpty()) {
+                return@withContext files.mapIndexed { index, file ->
+                    val mark = if (file.quickkey in saved) " (separado)" else ""
+                    SAnime.create().apply {
+                        url = "file::${file.quickkey}::${file.filename}"
+                        title = "[${index + 1}] ${file.filename.substringBeforeLast('.')}$mark"
+                        ownCover(url)?.let { thumbnail_url = it }
+                    }
+                }
+            }
+
+            val chosen = numbers.map { files.getOrNull(it - 1) ?: throw Exception("No existe el archivo $it") }
+            val names = chosen.filterNot { it.quickkey in saved }.map { file ->
+                val name = cleanName(file.filename)
+                val url = "$baseUrl/file/${file.quickkey}/${Uri.encode(file.filename)}/file"
+                val entry = MediaFirePreferences.Entry(
+                    name,
+                    url,
+                    SAnime.UNKNOWN,
+                    MalRef.Auto.takeIf { malClient.isConfigured },
+                    FansubUtils.detect(listOf(file.filename)),
+                )
+                MediaFirePreferences.addEntry(preferences, entry)
+                name
+            }
+            cachedAnimes = null
+            MediaFirePreferences.clearCompletedCache(preferences)
+            if (names.isNotEmpty()) toast("Separado: ${names.joinToString(", ")}")
+
+            val ids = chosen.map { savedEntryId("file::${it.quickkey}") } + targetId
+            getPopularAnime(1).animes.filter { animeId(it.url) in ids }
+        }
+    }
+
+    private suspend fun restoreExtracted(targetId: String, folderKey: String): List<SAnime> {
+        val keys = groups.walk(folderKey, 0).map { it.quickkey }.toSet()
+        MediaFirePreferences.getEntries(preferences)
+            .filter { (extractor.parseLink(it.url) as? MediaFireLink.File)?.quickkey in keys }
+            .forEach { MediaFirePreferences.removeEntryByLine(preferences, it.url, ::linkKey) }
+        cachedAnimes = null
+        MediaFirePreferences.clearCompletedCache(preferences)
+        toast("Archivos devueltos a la carpeta")
+        return getPopularAnime(1).animes.filter { animeId(it.url) == targetId }
+    }
+
+    /** Quita etiquetas entre corchetes o paréntesis para titular y buscar en MyAnimeList. */
+    private fun cleanName(filename: String): String {
+        val base = filename.substringBeforeLast('.')
+        return base.replace(tagsRegex, " ").replace('_', ' ').replace(Regex("\\s+"), " ").trim().ifEmpty { base }
+    }
+
+    private fun toast(message: String) {
+        Handler(Looper.getMainLooper()).post { Toast.makeText(Injekt.get<Application>(), message, Toast.LENGTH_LONG).show() }
+    }
+
+    /** Líneas guardadas que corresponden a estos enlaces. */
+    private fun savedEntries(links: List<String>): List<MediaFirePreferences.Entry> {
+        val saved = MediaFirePreferences.getEntries(preferences).associateBy { linkKey(it.url) }
+        return links.mapNotNull { saved[linkKey(it)] }
+    }
+
+    /** Anota las líneas que absorbe el grupo (para devolverlas al deshacerlo) y las quita. */
+    private fun absorb(id: String, absorbed: List<MediaFirePreferences.Entry>) {
+        val origins = groups.store.origins(id)
+        val lines = origins.lines + absorbed.map(MediaFirePreferences::formatLine)
+        groups.store.setOrigins(id, GroupOrigins(lines, origins.hiddenIds))
+        absorbed.forEach { MediaFirePreferences.removeEntryByLine(preferences, it.url, ::linkKey) }
+        cachedAnimes = null
+    }
+
+    /** Al borrar la línea de un grupo vuelve lo que estaba guardado antes de agrupar. */
+    private fun restoreDissolvedGroups() {
+        val active = MediaFirePreferences.getEntries(preferences).mapNotNull { GroupRef.idOf(it.url) }.toSet()
+        groups.store.removeUnused(active).forEach { origins ->
+            val saved = MediaFirePreferences.getEntries(preferences).map { linkKey(it.url) }.toSet()
+            origins.lines.mapNotNull(MediaFirePreferences::parseLine)
+                .filter { linkKey(it.url) !in saved }
+                .forEach { MediaFirePreferences.addEntry(preferences, it) }
+            origins.hiddenIds.forEach { HiddenIds.unhide(preferences, it) }
+        }
+        // Versiones anteriores los mandaban a ocultos.
+        MediaFirePreferences.getEntries(preferences).mapNotNull { GroupRef.idOf(it.url) }
+            .forEach { id -> groups.store.origins(id).hiddenIds.forEach { HiddenIds.unhide(preferences, it) } }
+    }
+
+    /** Claves de los enlaces que están dentro de algún grupo. */
+    private fun groupedKeys(entries: List<MediaFirePreferences.Entry>): Set<String> = entries
+        .mapNotNull { GroupRef.idOf(it.url) }
+        .flatMap { groups.store.links(it) }
+        .mapNotNull(::linkKey)
+        .toSet()
+
+    /** Un anime de dentro de otro enlace que ya está en un grupo. */
+    private fun isGrouped(anime: SAnime, grouped: Set<String>): Boolean {
+        val key = when (val ref = parseAnimeUrl(anime.url)) {
+            is AnimeUrlRef.ExpandedFile -> ref.quickkey
+            is AnimeUrlRef.ExpandedFolder -> ref.key
+            else -> return false
+        }
+        return key in grouped && MediaFirePreferences.animeRoot(preferences, animeId(anime.url)) != key
     }
 
     override fun getFilterList() = AnimeFilterList(
         InfoFilter("Pega una URL de carpeta o archivo MediaFire para agregarlo"),
         InfoFilter("Con \"Automático\" se busca en MyAnimeList (necesita el Client ID). Para un anime exacto agrega ::mal=ID al final de la URL"),
+        InfoFilter("Para unir varios: marca \"Agrupar enlaces\", pon un nombre y separa las URL o ID con comas"),
+        InfoFilter("Con la URL vacía se agrupan los resultados de la búsqueda"),
+        InfoFilter("Dividir un grupo: ID::1-12,13-24 (ID::todo quita el rango)"),
+        InfoFilter("Separar archivos de una carpeta: ID::extraer y luego ID::extraer::1,5"),
         SeparatorFilter(),
+        GroupFilter(),
         UrlFilter(),
         NameFilter(),
         FansubFilter(),
@@ -410,9 +807,11 @@ abstract class MediaFireSrc :
         data class RootFolder(val entryUrl: String) : AnimeUrlRef()
         data class ExpandedFile(val quickkey: String, val filename: String) : AnimeUrlRef()
         data class ExpandedFolder(val key: String, val name: String) : AnimeUrlRef()
+        data class Group(val id: String) : AnimeUrlRef()
     }
 
     private fun parseAnimeUrl(url: String): AnimeUrlRef = when {
+        url.startsWith(GroupRef.PREFIX) -> AnimeUrlRef.Group(url.removePrefix(GroupRef.PREFIX))
         url.startsWith("missing::") -> AnimeUrlRef.Missing(url.removePrefix("missing::"))
         url.startsWith("file::") -> {
             val rest = url.removePrefix("file::")
@@ -438,6 +837,7 @@ abstract class MediaFireSrc :
         is AnimeUrlRef.RootFolder -> ref.entryUrl
         is AnimeUrlRef.ExpandedFile -> "$baseUrl/file/${ref.quickkey}"
         is AnimeUrlRef.ExpandedFolder -> "$baseUrl/folder/${ref.key}"
+        is AnimeUrlRef.Group -> groups.store.links(ref.id).firstOrNull() ?: baseUrl
     }
 
     override suspend fun fetchAnimeUpdate(
@@ -536,13 +936,17 @@ abstract class MediaFireSrc :
             )
         }
 
+        if (ref is AnimeUrlRef.Group) return listGroupEpisodes(anime, ref.id)
+
         val key = when (ref) {
             is AnimeUrlRef.RootFolder -> (extractor.parseLink(ref.entryUrl) as? MediaFireLink.Folder)?.key
             is AnimeUrlRef.ExpandedFolder -> ref.key
             else -> null
         } ?: return emptyList()
 
-        val videoFiles: List<MediaFireFolderEntry> = extractor.listFiles(key).filter { isVideo(it.filename) }
+        val extracted = savedFileKeys()
+        val videoFiles: List<MediaFireFolderEntry> = extractor.listFiles(key)
+            .filter { isVideo(it.filename) && it.quickkey !in extracted }
 
         val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(videoFiles, { it.filename }, showFilename)
         val label = unknownLabel(anime, sorted.map { it.display })
@@ -557,6 +961,48 @@ abstract class MediaFireSrc :
                     }.getOrElse { 0L }
                 }
             }
+    }
+
+    /** Episodios de todos los enlaces juntos; cada uno muestra su fansub. */
+    private fun listGroupEpisodes(anime: SAnime, id: String): List<SEpisode> {
+        val forced = entryFor(anime.url)
+            ?.let { MediaFirePreferences.manualFansub(preferences, animeId(anime.url)) ?: it.fansub }
+            ?.ifBlank { null }
+        val extracted = savedFileKeys()
+        val files = groups.files(id).filterNot { it.file.quickkey in extracted }
+        val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(files, { it.file.filename }, showFilename)
+        val range = groups.store.range(id)
+        // OVAs, especiales y archivos sin número quedan en la primera parte.
+        val visible = if (range == null) {
+            sorted
+        } else {
+            sorted.filter {
+                if (isNumbered(it.item.file.filename)) it.display.episodeNumber.toInt() in range else range.first <= 1
+            }
+        }
+        val offset = (range?.first ?: 1) - 1
+        val label = unknownLabel(anime, visible.map { it.display })
+        return visible.map { seasoned ->
+            val file = seasoned.item.file
+            val shift = if (isNumbered(file.filename)) offset else 0
+            val number = seasoned.display.episodeNumber - shift
+            SEpisode.create().apply {
+                url = "file::${file.quickkey}::${file.filename}"
+                name = label?.takeIf { seasoned.display.isUnknown } ?: renumber(seasoned.display.name, shift)
+                episode_number = number
+                scanlator = forced ?: seasoned.item.fansub
+                date_upload = runCatching { dateFormat.parse(file.created)?.time ?: 0L }.getOrElse { 0L }
+            }
+        }
+    }
+
+    private fun isNumbered(filename: String) = FilenameUtils.detectCategory(filename) == FilenameUtils.EpisodeCategory.EPISODE
+
+    /** "Episodio 13" pasa a "Episodio 1" en la segunda parte; otros nombres no cambian. */
+    private fun renumber(name: String, shift: Int): String = if (shift == 0) {
+        name
+    } else {
+        episodeLabel.replace(name) { "Episodio ${it.groupValues[1].toInt() - shift}" }
     }
 
     // ── Hosters ───────────────────────────────────────────────────────────────
@@ -607,6 +1053,11 @@ abstract class MediaFireSrc :
     private fun hideNested(input: String): Boolean {
         val id = parseEntryId(input) ?: return false
         val root = MediaFirePreferences.animeRoot(preferences, id) ?: return false
+        // Un grupo nunca se oculta: se borra su línea para deshacerlo.
+        if (GroupRef.idOf(root) != null) {
+            HiddenIds.unhide(preferences, id)
+            return false
+        }
         if (id in listOf(savedEntryId("folder::$root"), savedEntryId("file::$root"), savedEntryId("missing::$root"))) return false
         HiddenIds.hide(preferences, id)
         refreshHidden()
@@ -633,6 +1084,7 @@ abstract class MediaFireSrc :
                     "Las carpetas marcadas como completadas se leen una sola vez y se guardan; si una cambia " +
                     "o se elimina, usa \"Refrescar enlaces guardados\".\n\n" +
                     "Para eliminar una entrada, borra la línea completa.\n\n" +
+                    "Una línea con grupo=ID es una agrupación: al borrarla se deshace y vuelven los enlaces que ya tenías guardados.\n\n" +
                     "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
             )
             setDefaultValue("")
@@ -694,13 +1146,16 @@ abstract class MediaFireSrc :
             )
             setDefaultValue("")
             setOnPreferenceChangeListener { _, newValue ->
-                val lineToRemove = (newValue as String).trim()
+                val input = (newValue as String).trim()
+                val lineToRemove = savedFileUrl(input) ?: input
                 if (hideNested(lineToRemove)) {
                     cachedAnimes = null
                     Toast.makeText(screen.context, "Anime oculto; el enlace se mantiene", Toast.LENGTH_LONG).show()
                     android.os.Handler(android.os.Looper.getMainLooper()).post { removeEntryPref.text = "" }
                 } else if (lineToRemove.isNotBlank()) {
-                    val updated = MediaFirePreferences.removeEntryByLine(preferences, lineToRemove, ::linkKey)
+                    MediaFirePreferences.removeEntryByLine(preferences, lineToRemove, ::linkKey)
+                    restoreDissolvedGroups()
+                    val updated = preferences.getString(MediaFirePreferences.PREF_KEY, "").orEmpty()
                     cachedAnimes = null
                     folderListPref.text = updated
 

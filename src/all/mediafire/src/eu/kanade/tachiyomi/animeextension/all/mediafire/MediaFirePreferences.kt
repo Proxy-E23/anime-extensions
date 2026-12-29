@@ -98,7 +98,7 @@ object MediaFirePreferences {
         return Entry(name, url, status, suffixes.mal, fansub?.ifBlank { null })
     }
 
-    private fun formatLine(entry: Entry): String = buildString {
+    internal fun formatLine(entry: Entry): String = buildString {
         append(entry.name).append("::").append(entry.url)
         statusToCode(entry.status)?.let { append("::").append(it) }
         entry.mal?.let { append(it.toSuffix()) }

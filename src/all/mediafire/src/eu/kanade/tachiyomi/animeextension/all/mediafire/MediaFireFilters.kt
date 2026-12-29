@@ -5,6 +5,8 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 
 class UrlFilter : AnimeFilter.Text("URL de carpeta o archivo MediaFire", "")
 
+class GroupFilter : AnimeFilter.CheckBox("Agrupar enlaces", false)
+
 class NameFilter : AnimeFilter.Text("Nombre (editable)", "")
 
 class SeparatorFilter : AnimeFilter.Separator()
