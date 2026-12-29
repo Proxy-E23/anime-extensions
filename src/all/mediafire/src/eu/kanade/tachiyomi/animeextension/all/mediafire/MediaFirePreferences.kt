@@ -166,8 +166,8 @@ object MediaFirePreferences {
 
     private const val CACHE_COMPLETED_KEY = "mediafire_cache_completed_v2"
 
-    /** Caché de carpetas marcadas como completadas. Clave: "<folderKey>::<nombre guardado>". */
-    fun readCompletedCache(prefs: SharedPreferences): Map<String, List<CachedAnime>> {
+    /** Caché del catálogo por enlace. Clave: "<folderKey>::<nombre guardado>". */
+    fun readCatalogCache(prefs: SharedPreferences): Map<String, List<CachedAnime>> {
         val raw = prefs.getString(CACHE_COMPLETED_KEY, null) ?: return emptyMap()
         return runCatching {
             val obj = JSONObject(raw)
@@ -181,7 +181,7 @@ object MediaFirePreferences {
         }.getOrDefault(emptyMap())
     }
 
-    fun writeCompletedCache(prefs: SharedPreferences, map: Map<String, List<CachedAnime>>) {
+    fun writeCatalogCache(prefs: SharedPreferences, map: Map<String, List<CachedAnime>>) {
         val obj = JSONObject()
         map.forEach { (key, list) ->
             val arr = JSONArray()
@@ -191,7 +191,7 @@ object MediaFirePreferences {
         prefs.edit().putString(CACHE_COMPLETED_KEY, obj.toString()).apply()
     }
 
-    fun clearCompletedCache(prefs: SharedPreferences) {
+    fun clearCatalogCache(prefs: SharedPreferences) {
         prefs.edit().remove(CACHE_COMPLETED_KEY).apply()
     }
 }

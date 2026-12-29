@@ -55,6 +55,7 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.text.SimpleDateFormat
 import java.util.Locale
+import kotlin.concurrent.thread
 
 @Source
 abstract class MediaFireSrc :
@@ -94,7 +95,7 @@ abstract class MediaFireSrc :
         return ext in listOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "flv", "wmv", "ts", "m2ts")
     }
 
-    private val rangeCommand = Regex("""(.+?)::(todo|\d+-\d+(?:\s*,\s*\d+-\d+)*)""", RegexOption.IGNORE_CASE)
+    private val rangeCommand = Regex("""(.+?)::(todo|\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*)""", RegexOption.IGNORE_CASE)
     private val extractCommand = Regex("""(.+?)::extraer(?:::([\d,\s]+))?""", RegexOption.IGNORE_CASE)
     private val tagsRegex = Regex("""\[[^\]]*]|\([^)]*\)""")
     private val episodeLabel = Regex("""^Episodio (\d+)(?![\d.])""")
@@ -300,21 +301,19 @@ abstract class MediaFireSrc :
         }
     }
 
-    /**
-     * Las carpetas completadas (a mano o según MyAnimeList) se guardan en disco y no se
-     * vuelven a pedir; las demás se leen una vez por sesión.
-     */
+    /** Usa lo guardado de cada enlace; solo lee de MediaFire lo que aún no está en caché. */
     private fun buildEntryAnimes(entries: List<MediaFirePreferences.Entry>): List<SAnime> {
-        val diskCache = MediaFirePreferences.readCompletedCache(preferences)
+        val diskCache = MediaFirePreferences.readCatalogCache(preferences)
         val newDiskCache = mutableMapOf<String, List<MediaFirePreferences.CachedAnime>>()
         val results = mutableListOf<SAnime>()
+        val pending = mutableListOf<Pair<MediaFirePreferences.Entry, List<MediaFirePreferences.CachedAnime>>>()
 
         entries.forEach { entry ->
             if (linkKey(entry.url) == null) return@forEach
             // El nombre forma parte de la clave porque define los títulos ("Nombre - Subcarpeta").
             val cacheKey = "${linkKey(entry.url)}::${entry.name}"
 
-            val cached = diskCache[cacheKey]?.takeIf { list -> list.all { toSAnime(entry, it).status == SAnime.COMPLETED } }
+            val cached = diskCache[cacheKey]
             val items = cached ?: listAnimes(entry)
             if (items == null) {
                 // Una carpeta caída nunca se guarda en disco.
@@ -324,11 +323,15 @@ abstract class MediaFireSrc :
 
             val animes = items.map { toSAnime(entry, it) }
             results += animes
-            if (animes.isNotEmpty() && animes.all { it.status == SAnime.COMPLETED }) newDiskCache[cacheKey] = items
+            if (animes.isNotEmpty()) newDiskCache[cacheKey] = items
+            // Lo guardado se muestra ya; lo que puede cambiar se revisa después. Los grupos, al entrar.
+            val canChange = GroupRef.idOf(entry.url) == null && animes.any { it.status != SAnime.COMPLETED }
+            if (cached != null && canChange) pending += entry to cached
         }
 
-        // Poda: solo quedan en disco las carpetas que siguen guardadas y completadas.
-        if (newDiskCache != diskCache) MediaFirePreferences.writeCompletedCache(preferences, newDiskCache)
+        // Poda: solo quedan en disco los enlaces que siguen guardados.
+        if (newDiskCache != diskCache) MediaFirePreferences.writeCatalogCache(preferences, newDiskCache)
+        checkInBackground(pending)
         val grouped = groupedKeys(entries)
         val extracted = savedFileKeys()
         return results.filterNot {
@@ -538,7 +541,6 @@ abstract class MediaFireSrc :
             // Las partes de un grupo dividido comparten los enlaces.
             familyEntries(id).forEach { entry -> GroupRef.idOf(entry.url)?.let { groups.store.setLinks(it, current + added) } }
             absorb(id, absorbed)
-            MediaFirePreferences.clearCompletedCache(preferences)
             toast("Grupo actualizado: entra al anime y desliza para ver los episodios nuevos")
         }
         return showGroup(target)
@@ -549,7 +551,10 @@ abstract class MediaFireSrc :
         val family = groups.store.family(id) ?: id
         return MediaFirePreferences.getEntries(preferences)
             .filter { entry -> GroupRef.idOf(entry.url)?.let { (groups.store.family(it) ?: it) == family } == true }
-            .sortedBy { entry -> GroupRef.idOf(entry.url)?.let { groups.store.range(it)?.first } ?: 0 }
+            .sortedBy { entry ->
+                val range = GroupRef.idOf(entry.url)?.let { groups.store.range(it) }
+                if (range?.last == 0) Int.MAX_VALUE else range?.first ?: 0
+            }
     }
 
     /**
@@ -564,7 +569,7 @@ abstract class MediaFireSrc :
                 emptyList()
             } else {
                 spec.split(',').map { it.trim().substringBefore('-').toInt()..it.trim().substringAfter('-').toInt() }
-                    .sortedBy { it.first }
+                    .sortedBy { if (it.last == 0) Int.MAX_VALUE else it.first }
             }
             if (ranges.any { it.isEmpty() }) throw Exception("Rango inválido: $spec")
 
@@ -604,7 +609,6 @@ abstract class MediaFireSrc :
                 parts
             }
             cachedAnimes = null
-            MediaFirePreferences.clearCompletedCache(preferences)
             toast("Rangos aplicados: entra a cada anime y desliza para actualizar")
             shown.flatMap(::showGroup)
         }
@@ -624,8 +628,9 @@ abstract class MediaFireSrc :
         val saved = savedEntries(listOf(link)).firstOrNull()
         val source = entryFor(anime.url)
         val id = groups.store.create(listOf(link))
+        val ownName = nestedSearchName(anime.title, source?.name.orEmpty()).replace(tagsRegex, " ").trim()
         val entry = MediaFirePreferences.Entry(
-            saved?.name ?: anime.title,
+            saved?.name ?: ownName.ifEmpty { anime.title },
             GroupRef.urlOf(id),
             source?.status ?: SAnime.UNKNOWN,
             saved?.mal ?: MalRef.Auto.takeIf { malClient.isConfigured },
@@ -698,7 +703,6 @@ abstract class MediaFireSrc :
                 name
             }
             cachedAnimes = null
-            MediaFirePreferences.clearCompletedCache(preferences)
             if (names.isNotEmpty()) toast("Separado: ${names.joinToString(", ")}")
 
             val ids = chosen.map { savedEntryId("file::${it.quickkey}") } + targetId
@@ -712,7 +716,6 @@ abstract class MediaFireSrc :
             .filter { (extractor.parseLink(it.url) as? MediaFireLink.File)?.quickkey in keys }
             .forEach { MediaFirePreferences.removeEntryByLine(preferences, it.url, ::linkKey) }
         cachedAnimes = null
-        MediaFirePreferences.clearCompletedCache(preferences)
         toast("Archivos devueltos a la carpeta")
         return getPopularAnime(1).animes.filter { animeId(it.url) == targetId }
     }
@@ -721,6 +724,37 @@ abstract class MediaFireSrc :
     private fun cleanName(filename: String): String {
         val base = filename.substringBeforeLast('.')
         return base.replace(tagsRegex, " ").replace('_', ' ').replace(Regex("\\s+"), " ").trim().ifEmpty { base }
+    }
+
+    private var updatesChecked = false
+
+    /** Una vez por sesión: si algo cambió, actualiza la caché y avisa. */
+    private fun checkInBackground(pending: List<Pair<MediaFirePreferences.Entry, List<MediaFirePreferences.CachedAnime>>>) {
+        if (updatesChecked || pending.isEmpty()) return
+        updatesChecked = true
+        thread {
+            val updates = CatalogUpdates(extractor, ::isVideo)
+            val fresh = mutableMapOf<String, List<MediaFirePreferences.CachedAnime>?>()
+            pending.forEach { (entry, items) ->
+                // Si MediaFire falla, se conserva lo guardado.
+                runCatching {
+                    val key = (extractor.parseLink(entry.url) as? MediaFireLink.Folder)?.key ?: return@runCatching
+                    val cacheKey = "$key::${entry.name}"
+                    if (extractor.isFolderMissing(key)) {
+                        fresh[cacheKey] = null
+                    } else if (updates.changed(key, items)) {
+                        val listed = listAnimes(entry)
+                        if (!listed.isNullOrEmpty() && listed != items) fresh[cacheKey] = listed
+                    }
+                }
+            }
+            if (fresh.isEmpty()) return@thread
+            val cache = MediaFirePreferences.readCatalogCache(preferences).toMutableMap()
+            fresh.forEach { (cacheKey, items) -> if (items == null) cache.remove(cacheKey) else cache[cacheKey] = items }
+            MediaFirePreferences.writeCatalogCache(preferences, cache)
+            cachedAnimes = null
+            toast("Hay cambios en tus enlaces: sal y vuelve a entrar a la extensión")
+        }
     }
 
     private fun toast(message: String) {
@@ -977,10 +1011,14 @@ abstract class MediaFireSrc :
             sorted
         } else {
             sorted.filter {
-                if (isNumbered(it.item.file.filename)) it.display.episodeNumber.toInt() in range else range.first <= 1
+                if (isNumbered(it.item.file.filename)) it.display.episodeNumber.toInt() in range else range.first <= 1 && range.last >= 1
             }
         }
-        val offset = (range?.first ?: 1) - 1
+        val offset = when {
+            range == null -> 0
+            range.last == 0 -> -1
+            else -> (range.first - 1).coerceAtLeast(0)
+        }
         val label = unknownLabel(anime, visible.map { it.display })
         return visible.map { seasoned ->
             val file = seasoned.item.file
@@ -1081,8 +1119,8 @@ abstract class MediaFireSrc :
                 "Una entrada por línea.\n\nEjemplo:\nNombre::URL de MediaFire\n\n" +
                     "Al final puedes agregar ::mal o ::mal=12345 (MyAnimeList), ::e, ::c o ::d (estado) y ::fs=Fansub.\n" +
                     "Ejemplo: Mi anime::https://www.mediafire.com/folder/abc123::c\n\n" +
-                    "Las carpetas marcadas como completadas se leen una sola vez y se guardan; si una cambia " +
-                    "o se elimina, usa \"Refrescar enlaces guardados\".\n\n" +
+                    "El catálogo se guarda y las carpetas en emisión se revisan de fondo; si una completada cambia, " +
+                    "usa \"Refrescar enlaces guardados\".\n\n" +
                     "Para eliminar una entrada, borra la línea completa.\n\n" +
                     "Una línea con grupo=ID es una agrupación: al borrarla se deshace y vuelven los enlaces que ya tenías guardados.\n\n" +
                     "Para ver los cambios reflejados en el catálogo, cierra y vuelve a abrir la extensión.",
@@ -1213,11 +1251,11 @@ abstract class MediaFireSrc :
                 screen = screen,
                 prefKey = "mediafire_refresh_saved_links",
                 prefTitle = "Refrescar enlaces guardados",
-                prefSummary = "Las carpetas en emisión o desconocidas se leen al abrir Anikku; las completadas " +
-                    "se guardan. Esto fuerza una nueva lectura de todas, completadas incluidas.",
+                prefSummary = "El catálogo abre desde lo guardado y busca cambios de fondo. " +
+                    "Esto fuerza una nueva lectura de todo.",
                 toastText = "Los enlaces se actualizarán al abrir el catálogo",
             ) {
-                MediaFirePreferences.clearCompletedCache(preferences)
+                MediaFirePreferences.clearCatalogCache(preferences)
                 cachedAnimes = null
             },
         )
