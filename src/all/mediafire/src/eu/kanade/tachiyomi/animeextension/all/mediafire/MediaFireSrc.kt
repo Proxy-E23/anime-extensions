@@ -16,6 +16,8 @@ import aniyomi.lib.covers.OwnCovers
 import aniyomi.lib.filenameutils.FansubUtils
 import aniyomi.lib.filenameutils.FilenameUtils
 import aniyomi.lib.malclient.HiddenIds
+import aniyomi.lib.malclient.InfoEdit
+import aniyomi.lib.malclient.InfoOverride
 import aniyomi.lib.malclient.MAL_INFO_SETTING
 import aniyomi.lib.malclient.MalClient
 import aniyomi.lib.malclient.MalClientIdStore
@@ -207,9 +209,9 @@ abstract class MediaFireSrc :
         MediaFirePreferences.rememberAnime(preferences, id, linkKey(entry.url).orEmpty(), item.title)
         MediaFirePreferences.rememberFansub(preferences, id, item.fansub)
         val (ref, manualStatus) = infoFor(entry, item.url)
-        val mal = ref?.let { malClient.peek(it, nestedSearchName(item.title, entry.name)) }
+        val mal = ref?.let { malClient.peek(it, nestedSearchName(customName(id) ?: item.title, entry.name)) }
         url = item.url
-        title = mal?.title ?: item.title
+        title = customName(id) ?: mal?.title ?: item.title
         preferences.edit().putString("mediafire_shown_${animeId(item.url)}", title).apply()
         thumbnail_url = mal?.picture ?: ownCover(item.url)
         artist = fansubFor(entry, item.url)
@@ -880,7 +882,7 @@ abstract class MediaFireSrc :
 
     // La url interna no es una ruta del sitio (ver formatos arriba): la del webview se
     // reconstruye según el tipo de entrada.
-    override fun getAnimeUrl(anime: SAnime): String = if (webEditor) editorPage.animeUrl(animeId(anime.url), anime.title, { editorLinks(anime) }) { saveHidden(anime, it) } else siteUrl(anime)
+    override fun getAnimeUrl(anime: SAnime): String = if (webEditor) editorPage.animeUrl(animeId(anime.url), anime.title, { editorLinks(anime) }) { saveEdits(anime, it) } else siteUrl(anime)
 
     override fun getEpisodeUrl(episode: SEpisode): String = "$SITE_URL/file/${episode.url.split("::").getOrElse(1) { "" }}"
 
@@ -930,9 +932,24 @@ abstract class MediaFireSrc :
 
     private fun hiddenEpisodes(anime: SAnime): Set<String> = preferences.getStringSet("webview_anime_skip_${animeId(anime.url)}", null).orEmpty()
 
-    private fun saveHidden(anime: SAnime, hidden: Set<String>): String {
-        preferences.edit().putStringSet("webview_anime_skip_${animeId(anime.url)}", hidden).apply()
-        return "Guardado. Vuelve al anime y desliza para actualizar"
+    // Nombre puesto a mano en la página; manda sobre el original y sobre el de MyAnimeList
+    private fun customName(id: String): String? = preferences.getString("webview_anime_name_$id", null)
+
+    private fun saveEdits(anime: SAnime, changes: WebAnimeEditor.Changes): String {
+        val id = animeId(anime.url)
+        preferences.edit().apply {
+            putStringSet("webview_anime_skip_$id", changes.hidden)
+            changes.name?.let { if (it.isEmpty()) remove("webview_anime_name_$id") else putString("webview_anime_name_$id", it) }
+        }.apply()
+        changes.malId?.let { malId ->
+            val status = MediaFirePreferences.getInfoOverride(preferences, id)?.statusCode
+            val edit = InfoEdit("ID=$id", InfoOverride(MalRef.Id(malId), status))
+            MediaFirePreferences.saveInfoEdits(preferences, listOf(edit))
+            runCatching { malClient.resolve(MalRef.Id(malId), anime.title) }
+        }
+        cachedAnimes = null
+        val warning = if (changes.malId != null && !malClient.isConfigured) " (la ficha necesita el Client ID de MyAnimeList)" else ""
+        return "Guardado$warning. Vuelve al anime y desliza para actualizar"
     }
 
     // Los episodios de la app, incluidos los ocultos, repartidos entre los enlaces que los aportan
@@ -975,7 +992,7 @@ abstract class MediaFireSrc :
 
         // Sin saber de qué enlace viene, se deja como está.
         val entry = entryFor(animeUrl) ?: return@withContext anime
-        val name = MediaFirePreferences.animeName(preferences, id) ?: anime.title
+        val name = customName(id) ?: MediaFirePreferences.animeName(preferences, id) ?: anime.title
         val (ref, manualStatus) = infoFor(entry, animeUrl)
 
         anime.apply {
@@ -993,7 +1010,7 @@ abstract class MediaFireSrc :
                 description = malResolutionDescription(resolution, ref, name, id, true)
                 (resolution as? MalResolution.Matched)?.mal?.let { mal ->
                     applyMalMetadata(this, mal)
-                    title = mal.title
+                    title = customName(id) ?: mal.title
                     status = resolveStatus(mal, manualStatus)
                 }
             }

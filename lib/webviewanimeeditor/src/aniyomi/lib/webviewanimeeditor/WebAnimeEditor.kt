@@ -30,6 +30,9 @@ class WebAnimeEditor(
     /** Un episodio; [key] lo identifica al guardar. */
     class Episode(val name: String, val key: String, val visible: Boolean)
 
+    /** Lo que envía Aplicar. [name] es null si no se tocó y vacío para volver al original. */
+    class Changes(val hidden: Set<String>, val name: String?, val malId: Int?)
+
     /** Un enlace con su ID y los episodios que aporta. */
     class Link(
         val name: String,
@@ -41,7 +44,7 @@ class WebAnimeEditor(
     private class Page(
         val title: String,
         val links: () -> List<Link>,
-        val save: ((Set<String>) -> String)? = null,
+        val save: ((Changes) -> String)? = null,
     )
 
     private val linkPages = ConcurrentHashMap<String, Page>()
@@ -63,9 +66,9 @@ class WebAnimeEditor(
 
     /**
      * Edición de un anime. [links] se consulta al abrir la página, fuera del hilo principal,
-     * y [save] recibe los episodios ocultos al pulsar Aplicar.
+     * y [save] recibe los cambios al pulsar Aplicar.
      */
-    fun animeUrl(id: String, title: String, links: () -> List<Link>, save: (Set<String>) -> String): String {
+    fun animeUrl(id: String, title: String, links: () -> List<Link>, save: (Changes) -> String): String {
         editPages[id] = Page(title, links, save)
         return homeUrl + "anime/" + Uri.encode(id)
     }
@@ -83,8 +86,9 @@ class WebAnimeEditor(
             val page = editPages[session.uri.removePrefix(prefix)].takeIf { session.uri.startsWith(prefix) }
             val save = page?.save ?: return@runCatching "Vuelve a abrir la página desde el anime"
             session.parseBody(HashMap())
-            val hidden = session.parameters["ocultos"]?.firstOrNull().orEmpty()
-            save(hidden.split(',').filter { it.isNotEmpty() }.toSet())
+            fun field(name: String) = session.parameters[name]?.firstOrNull()
+            val hidden = field("ocultos").orEmpty().split(',').filter { it.isNotEmpty() }.toSet()
+            save(Changes(hidden, field("nombre")?.trim(), field("mal")?.toIntOrNull()))
         }.getOrElse { "No se pudo guardar: ${it.message}" }
         return newFixedLengthResponse(Status.OK, "text/plain; charset=utf-8", message)
     }
@@ -117,7 +121,13 @@ class WebAnimeEditor(
         val rows = links.joinToString("", transform = ::linkRow)
         return """
             <h3>Editar anime</h3>
-            <input class="texto" value="$title" readonly>
+            <input id="nombre" class="texto" value="$title" placeholder="Vacío: vuelve al nombre original">
+            <details class="mal">
+              <summary>MyAnimeList</summary>
+              <button onclick="buscar()">Buscar con el nombre de arriba</button>
+              <div id="resultados"></div>
+              <input id="manual" class="texto" placeholder="O pega el ID o enlace de MyAnimeList">
+            </details>
             $rows
             <button onclick="aplicar()">Aplicar</button>
             <button onclick="copiar()">Copiar enlaces</button>
@@ -135,10 +145,69 @@ class WebAnimeEditor(
                 return;
               }
               var datos = new URLSearchParams({ ocultos: ocultos.map(function (c) { return c.value; }).join(',') });
+              var nombre = document.getElementById('nombre');
+              if (nombre.value !== nombre.defaultValue) datos.append('nombre', nombre.value);
+              var mal = malElegido();
+              if (mal === null) {
+                avisar('El ID o enlace de MyAnimeList no es válido');
+                return;
+              }
+              if (mal) datos.append('mal', mal);
               fetch(location.href, { method: 'POST', body: datos })
                 .then(function (r) { return r.text(); })
                 .then(avisar)
                 .catch(function () { avisar('Sin respuesta: vuelve a abrir la página desde el anime'); });
+            }
+            // Lo escrito a mano manda sobre la ficha marcada
+            function malElegido() {
+              var manual = document.getElementById('manual').value.trim();
+              if (manual) {
+                var id = manual.match(/anime\/(\d+)/) || manual.match(/^(\d+)${'$'}/);
+                return id ? id[1] : null;
+              }
+              var marcada = document.querySelector('input[name=mal]:checked');
+              return marcada ? marcada.value : '';
+            }
+            function agregarFicha(caja, valor, texto, portada) {
+              var fila = document.createElement('label');
+              fila.className = 'ficha';
+              var radio = document.createElement('input');
+              radio.type = 'radio';
+              radio.name = 'mal';
+              radio.value = valor;
+              fila.appendChild(radio);
+              if (portada) {
+                var imagen = document.createElement('img');
+                imagen.src = portada;
+                fila.appendChild(imagen);
+              }
+              fila.appendChild(document.createTextNode(texto));
+              caja.appendChild(fila);
+            }
+            // AniList no pide clave y entrega el ID de MyAnimeList (idMal)
+            function buscar() {
+              var caja = document.getElementById('resultados');
+              caja.textContent = 'Buscando...';
+              var consulta = 'query (${'$'}q: String) { Page(perPage: 8) { media(search: ${'$'}q, type: ANIME) ' +
+                '{ idMal title { romaji } format episodes seasonYear coverImage { medium } } } }';
+              fetch('https://graphql.anilist.co', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify({ query: consulta, variables: { q: document.getElementById('nombre').value.trim() } })
+              }).then(function (r) {
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                return r.json();
+              }).then(function (json) {
+                var lista = json.data.Page.media.filter(function (m) { return m.idMal; });
+                caja.textContent = lista.length ? '' : 'Sin coincidencias';
+                lista.forEach(function (m) {
+                  var datos = [m.seasonYear, m.format, m.episodes ? m.episodes + ' eps' : null].filter(Boolean).join(' · ');
+                  agregarFicha(caja, m.idMal, m.title.romaji + ' (' + datos + ')', m.coverImage.medium);
+                });
+                if (lista.length) agregarFicha(caja, '', 'Sin cambios', null);
+              }).catch(function (e) {
+                caja.textContent = 'No se pudo buscar: ' + e.message;
+              });
             }
             function copiar() {
               var marcados = Array.from(document.querySelectorAll('.enlace:checked'));
@@ -208,6 +277,9 @@ class WebAnimeEditor(
             input[type=checkbox]{width:20px;height:20px;margin:0;vertical-align:middle}
             .texto,textarea{box-sizing:border-box;width:100%;padding:12px;background:#222;color:#eee;border:1px solid #555}
             button{display:block;width:100%;padding:14px;margin:8px 0}
+            .mal{margin:20px 0}.mal summary{padding:8px 0}
+            .ficha{display:flex;align-items:center;gap:10px}.ficha img{width:48px}
+            input[type=radio]{width:20px;height:20px;margin:0}
             </style>
             </head>
             <body>
