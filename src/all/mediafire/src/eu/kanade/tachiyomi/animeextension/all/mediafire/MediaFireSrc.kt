@@ -37,6 +37,7 @@ import aniyomi.lib.malclient.savedEntryId
 import aniyomi.lib.mediafireextractor.MediaFireExtractor
 import aniyomi.lib.mediafireextractor.MediaFireFolderEntry
 import aniyomi.lib.mediafireextractor.MediaFireLink
+import aniyomi.lib.webviewanimeeditor.WebAnimeEditor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -57,12 +58,26 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlin.concurrent.thread
 
+private const val SITE_URL = "https://www.mediafire.com"
+private const val WEB_EDITOR_KEY = "webview_anime_editor"
+
 @Source
 abstract class MediaFireSrc :
     AniSource(),
     ConfigurableAnimeSource {
 
     override val supportsLatest = false
+
+    private val webEditor: Boolean
+        get() = preferences.getBoolean(WEB_EDITOR_KEY, false)
+
+    private val editorPage by lazy {
+        WebAnimeEditor(Injekt.get<Application>(), "MediaFire", MediaFireSrc::class.java.name.substringBeforeLast('.'))
+    }
+
+    // Anikku abre baseUrl con el botón WebView del catálogo
+    override val baseUrl: String
+        get() = if (webEditor) editorPage.homeUrl else SITE_URL
 
     private val preferences: SharedPreferences by getPreferencesLazy()
 
@@ -73,13 +88,13 @@ abstract class MediaFireSrc :
     private val browserHeaders by lazy {
         headers.newBuilder()
             .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .set("Referer", "$baseUrl/")
+            .set("Referer", "$SITE_URL/")
             .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .set("Accept-Language", "en-US,en;q=0.5")
             .build()
     }
 
-    private val extractor by lazy { MediaFireExtractor(client, browserHeaders, baseUrl) }
+    private val extractor by lazy { MediaFireExtractor(client, browserHeaders, SITE_URL) }
 
     // MyAnimeList: el Client ID se comparte con las demás extensiones que usan la lib.
     private val malClient by lazy { MalClient(client, { MalClientIdStore.read(preferences) }) }
@@ -464,8 +479,8 @@ abstract class MediaFireSrc :
         return when (val ref = parseAnimeUrl(anime.url)) {
             is AnimeUrlRef.RootFile -> ref.entryUrl
             is AnimeUrlRef.RootFolder -> ref.entryUrl
-            is AnimeUrlRef.ExpandedFile -> "$baseUrl/file/${ref.quickkey}"
-            is AnimeUrlRef.ExpandedFolder -> "$baseUrl/folder/${ref.key}"
+            is AnimeUrlRef.ExpandedFile -> "$SITE_URL/file/${ref.quickkey}"
+            is AnimeUrlRef.ExpandedFolder -> "$SITE_URL/folder/${ref.key}"
             is AnimeUrlRef.Group -> GroupRef.urlOf(ref.id)
             is AnimeUrlRef.Missing -> throw Exception("El ID $id no se puede agrupar")
         }
@@ -691,7 +706,7 @@ abstract class MediaFireSrc :
             val chosen = numbers.map { files.getOrNull(it - 1) ?: throw Exception("No existe el archivo $it") }
             val names = chosen.filterNot { it.quickkey in saved }.map { file ->
                 val name = cleanName(file.filename)
-                val url = "$baseUrl/file/${file.quickkey}/${Uri.encode(file.filename)}/file"
+                val url = "$SITE_URL/file/${file.quickkey}/${Uri.encode(file.filename)}/file"
                 val entry = MediaFirePreferences.Entry(
                     name,
                     url,
@@ -865,13 +880,44 @@ abstract class MediaFireSrc :
 
     // La url interna no es una ruta del sitio (ver formatos arriba): la del webview se
     // reconstruye según el tipo de entrada.
-    override fun getAnimeUrl(anime: SAnime): String = when (val ref = parseAnimeUrl(anime.url)) {
-        is AnimeUrlRef.Missing -> baseUrl
+    override fun getAnimeUrl(anime: SAnime): String = if (webEditor) editorPage.animeUrl(anime.title) else siteUrl(anime)
+
+    override fun getEpisodeUrl(episode: SEpisode): String = "$SITE_URL/file/${episode.url.split("::").getOrElse(1) { "" }}"
+
+    private fun siteUrl(anime: SAnime): String = when (val ref = parseAnimeUrl(anime.url)) {
+        is AnimeUrlRef.Missing -> SITE_URL
         is AnimeUrlRef.RootFile -> ref.entryUrl
         is AnimeUrlRef.RootFolder -> ref.entryUrl
-        is AnimeUrlRef.ExpandedFile -> "$baseUrl/file/${ref.quickkey}"
-        is AnimeUrlRef.ExpandedFolder -> "$baseUrl/folder/${ref.key}"
-        is AnimeUrlRef.Group -> groups.store.links(ref.id).firstOrNull() ?: baseUrl
+        is AnimeUrlRef.ExpandedFile -> "$SITE_URL/file/${ref.quickkey}"
+        is AnimeUrlRef.ExpandedFolder -> "$SITE_URL/folder/${ref.key}"
+        is AnimeUrlRef.Group -> groupUrl(ref.id, anime)
+    }
+
+    // Un grupo de varios enlaces no tiene una dirección única: se listan en una página
+    private fun groupUrl(id: String, anime: SAnime): String {
+        val links = groups.store.links(id)
+        // Las partes de un grupo dividido comparten enlaces: se listan solo sus episodios
+        if (groups.store.range(id) != null) return editorPage.linksUrl(id, anime.title) { partLinks(anime, id) }
+        if (links.size < 2) return links.firstOrNull() ?: SITE_URL
+        return editorPage.linksUrl(id, anime.title) { links.mapNotNull(::editorLink) }
+    }
+
+    private fun partLinks(anime: SAnime, id: String): List<WebAnimeEditor.Link> = runCatching {
+        listGroupEpisodes(anime, id).asReversed().map {
+            WebAnimeEditor.Link(it.name, "$SITE_URL/file/${it.url.split("::")[1]}")
+        }
+    }.getOrDefault(emptyList())
+
+    private fun editorLink(url: String): WebAnimeEditor.Link? = when (val link = extractor.parseLink(url)) {
+        is MediaFireLink.File -> WebAnimeEditor.Link(
+            runCatching { resolveFileName(link.quickkey, link.filename) }.getOrDefault(link.quickkey),
+            "$SITE_URL/file/${link.quickkey}",
+        )
+        is MediaFireLink.Folder -> WebAnimeEditor.Link(
+            runCatching { extractor.fetchFolderName(link.key) }.getOrNull()?.ifBlank { null } ?: link.key,
+            "$SITE_URL/folder/${link.key}",
+        )
+        null -> null
     }
 
     override suspend fun fetchAnimeUpdate(
@@ -1107,6 +1153,13 @@ abstract class MediaFireSrc :
             key = MediaFirePreferences.PREF_SHOW_FILENAME
             title = "Mostrar nombre del archivo"
             summary = "Activado: muestra el nombre real del archivo.\nDesactivado: muestra \"Episodio 1\", \"Episodio 2\"…"
+            setDefaultValue(false)
+        }.also(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
+            key = WEB_EDITOR_KEY
+            title = "Ajustes avanzados vía WebView"
+            summary = "Activado: \"Abrir en WebView\" muestra la página de edición en vez de MediaFire."
             setDefaultValue(false)
         }.also(screen::addPreference)
 

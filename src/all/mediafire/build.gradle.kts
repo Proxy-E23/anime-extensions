@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "MediaFire"
-    versionCode = 29
+    versionCode = 30
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
@@ -21,4 +21,5 @@ dependencies {
     implementation(project(":lib:mediafireextractor"))
     implementation(project(":lib:covers"))
     implementation(project(":lib:malclient"))
+    implementation(project(":lib:webviewanimeeditor"))
 }
