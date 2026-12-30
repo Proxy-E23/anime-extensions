@@ -36,6 +36,7 @@ import aniyomi.lib.malclient.parseLineSuffixes
 import aniyomi.lib.malclient.resolveMal
 import aniyomi.lib.malclient.resolveStatus
 import aniyomi.lib.malclient.savedEntryId
+import aniyomi.lib.malclient.toSuffix
 import aniyomi.lib.mediafireextractor.MediaFireExtractor
 import aniyomi.lib.mediafireextractor.MediaFireFolderEntry
 import aniyomi.lib.mediafireextractor.MediaFireLink
@@ -74,7 +75,7 @@ abstract class MediaFireSrc :
         get() = preferences.getBoolean(WEB_EDITOR_KEY, false)
 
     private val editorPage by lazy {
-        WebAnimeEditor(Injekt.get<Application>(), "MediaFire", MediaFireSrc::class.java.name.substringBeforeLast('.'))
+        WebAnimeEditor(Injekt.get<Application>(), "MediaFire", MediaFireSrc::class.java.name.substringBeforeLast('.'), ::savedList)
     }
 
     // Anikku abre baseUrl con el botón WebView del catálogo
@@ -706,6 +707,7 @@ abstract class MediaFireSrc :
             }
 
             val chosen = numbers.map { files.getOrNull(it - 1) ?: throw Exception("No existe el archivo $it") }
+            chosen.forEach { preferences.edit().putString("webview_anime_from_${it.quickkey}", folderKey).apply() }
             val names = chosen.filterNot { it.quickkey in saved }.map { file ->
                 val name = cleanName(file.filename)
                 val url = "$SITE_URL/file/${file.quickkey}/${Uri.encode(file.filename)}/file"
@@ -950,6 +952,132 @@ abstract class MediaFireSrc :
         cachedAnimes = null
         val warning = if (changes.malId != null && !malClient.isConfigured) " (la ficha necesita el Client ID de MyAnimeList)" else ""
         return "Guardado$warning. Vuelve al anime y desliza para actualizar"
+    }
+
+    // Guardados para la página. El resumen sale de la caché del catálogo, sin consultar MediaFire
+    private fun savedList(): List<WebAnimeEditor.Saved> {
+        val catalog = MediaFirePreferences.readCatalogCache(preferences)
+        val entries = MediaFirePreferences.getEntries(preferences)
+        // De qué guardado sale cada anime, según lo que ya se listó en el catálogo
+        val parents = mutableMapOf<String, String>()
+        entries.forEach { entry ->
+            catalog["${linkKey(entry.url)}::${entry.name}"].orEmpty()
+                .mapNotNull { childKey(it.url) }
+                .filter { it != linkKey(entry.url) }
+                .forEach { parents.getOrPut(it) { entry.url } }
+        }
+        return entries.flatMap { entry ->
+            val group = GroupRef.idOf(entry.url)
+            val type = when {
+                group == null -> if (extractor.parseLink(entry.url) is MediaFireLink.Folder) "Carpeta" else "Archivo"
+                groups.store.range(group) != null -> groups.store.range(group)!!.let { "Episodios ${it.first} a ${it.last}" }
+                else -> "Grupo de ${groups.store.links(group).size} enlaces"
+            }
+            val known = catalog["${linkKey(entry.url)}::${entry.name}"].orEmpty()
+            val animes = ownAnimes(known)
+            val keys = group?.let { id -> groups.store.links(id).mapNotNull(::linkKey) }
+                ?: listOfNotNull((extractor.parseLink(entry.url) as? MediaFireLink.File)?.quickkey)
+            val parent = keys.firstNotNullOfOrNull { parentOf(it, parents, entries) }?.takeIf { it != entry.url }
+            // Una carpeta con varios animes muestra cada uno como su propio desplegable
+            val inner = if (known.size > 1) animes else emptyList()
+            val summary = (if (known.size > 1) emptyList() else savedIds(animes)) + savedState(entry, animes)
+            WebAnimeEditor.Saved(
+                entry.url,
+                entry.name,
+                type,
+                summary,
+                { savedDetails(entry, known) },
+                { savedLinks(entry, group) },
+                parent,
+                group?.let { groups.store.family(it) },
+            ).let { saved -> listOf(saved) + inner.map { childSaved(entry, it) } }
+        }
+    }
+
+    // Sin lo que ya se sacó a un grupo o se extrajo, para no contarlo dos veces
+    private fun ownAnimes(animes: List<MediaFirePreferences.CachedAnime>): List<MediaFirePreferences.CachedAnime> {
+        val grouped = groupedKeys(MediaFirePreferences.getEntries(preferences))
+        val extracted = savedFileKeys()
+        return animes.filterNot {
+            val anime = SAnime.create().apply { url = it.url }
+            isGrouped(anime, grouped) || (parseAnimeUrl(it.url) as? AnimeUrlRef.ExpandedFile)?.quickkey in extracted
+        }
+    }
+
+    // Un anime de dentro de una carpeta: sus episodios se cuentan solo al desplegarlo
+    private fun childSaved(entry: MediaFirePreferences.Entry, item: MediaFirePreferences.CachedAnime): WebAnimeEditor.Saved {
+        val anime = SAnime.create().apply {
+            url = item.url
+            title = item.title
+        }
+        val id = animeId(item.url)
+        val name = customName(id) ?: preferences.getString("mediafire_shown_$id", null) ?: item.title
+        val one = listOf(item)
+        return WebAnimeEditor.Saved(
+            "${entry.url}#${item.url}",
+            name,
+            if (parseAnimeUrl(item.url) is AnimeUrlRef.ExpandedFile) "Archivo" else "Carpeta",
+            savedIds(one) + savedState(entry, one),
+            { savedDetails(entry, one) },
+            { listOfNotNull(editorLink(siteUrl(anime))) },
+            entry.url,
+        )
+    }
+
+    private fun childKey(url: String): String? = when (val ref = parseAnimeUrl(url)) {
+        is AnimeUrlRef.ExpandedFile -> ref.quickkey
+        is AnimeUrlRef.ExpandedFolder -> ref.key
+        else -> null
+    }
+
+    // Un extraído puede venir de una subcarpeta: se busca entonces el guardado que la contiene
+    private fun parentOf(key: String, parents: Map<String, String>, entries: List<MediaFirePreferences.Entry>): String? {
+        parents[key]?.let { return it }
+        val folder = preferences.getString("webview_anime_from_$key", null) ?: return null
+        return entries.firstOrNull { linkKey(it.url) == folder }?.url ?: parents[folder]
+    }
+
+    private fun savedIds(animes: List<MediaFirePreferences.CachedAnime>): List<String> {
+        val single = animes.singleOrNull() ?: return animes.map { "${it.title} · ID=${animeId(it.url)}" }
+        val name = customName(animeId(single.url))?.let { "Nombre en la app: $it" }
+        return listOfNotNull("ID=${animeId(single.url)}", name)
+    }
+
+    private fun savedState(entry: MediaFirePreferences.Entry, animes: List<MediaFirePreferences.CachedAnime>): String {
+        val (mal, status) = animes.singleOrNull()?.let { infoFor(entry, it.url) } ?: (entry.mal to entry.status)
+        val code = when (status) {
+            SAnime.ONGOING -> "::e"
+            SAnime.COMPLETED -> "::c"
+            else -> null
+        }
+        return "Estado: " + listOfNotNull(mal?.toSuffix(), code).joinToString(" ").ifEmpty { "sin datos" }
+    }
+
+    private fun savedLinks(entry: MediaFirePreferences.Entry, group: String?): List<WebAnimeEditor.Link> {
+        val urls = group?.let { groups.store.links(it) } ?: listOf(entry.url)
+        return urls.mapNotNull { editorLink(it) }
+    }
+
+    private fun savedDetails(entry: MediaFirePreferences.Entry, known: List<MediaFirePreferences.CachedAnime>): List<String> {
+        if (known.size > 1) return listOf("Contiene ${ownAnimes(known).size} animes")
+        val all = known.ifEmpty { listAnimes(entry).orEmpty() }
+        val animes = ownAnimes(all)
+        var total = 0
+        var hidden = 0
+        animes.forEach { item ->
+            val anime = SAnime.create().apply {
+                url = item.url
+                title = item.title
+            }
+            val skipped = hiddenEpisodes(anime)
+            val keys = listEpisodes(anime).map(::fileKey)
+            total += keys.size
+            hidden += keys.count { it in skipped }
+        }
+        // Un fallo no debe reemplazar lo que ya se había visto
+        check(total > 0 || animes.size < all.size) { "puede estar caído" }
+        val ids = if (known.isEmpty()) savedIds(animes) else emptyList()
+        return ids + "Episodios: $total · Ocultos: $hidden"
     }
 
     // Los episodios de la app, incluidos los ocultos, repartidos entre los enlaces que los aportan

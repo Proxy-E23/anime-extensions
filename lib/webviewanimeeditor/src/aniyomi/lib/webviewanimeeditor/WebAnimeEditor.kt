@@ -26,7 +26,32 @@ class WebAnimeEditor(
     private val context: Context,
     private val service: String,
     private val packageName: String,
+    private val saved: () -> List<Saved> = { emptyList() },
 ) {
+    /** Un anime guardado. [key] identifica su caché; [details] y [links] se consultan al desplegarlo. */
+    class Saved(
+        val key: String,
+        val title: String,
+        val type: String,
+        val summary: List<String>,
+        val details: () -> List<String>,
+        val links: () -> List<Link>,
+        /** Clave del guardado del que salió. */
+        val parent: String? = null,
+        /** Partes de una misma división. */
+        val family: String? = null,
+    )
+
+    // La última lista mostrada, para responder por posición al desplegar
+    @Volatile
+    private var savedItems: List<Saved> = emptyList()
+
+    // Lo último que se vio de cada guardado, para mostrarlo al instante
+    private val cache by lazy { context.getSharedPreferences("webviewanimeeditor_$packageName", Context.MODE_PRIVATE) }
+
+    // Lo ya comprobado en esta sesión, para no repetir peticiones
+    private val checked = ConcurrentHashMap<String, Boolean>()
+
     /** Un episodio; [key] lo identifica al guardar. */
     class Episode(val name: String, val key: String, val visible: Boolean)
 
@@ -61,7 +86,7 @@ class WebAnimeEditor(
 
     private val icon: String? by lazy { iconDataUri() }
 
-    /** Lista de guardados. */
+    /** Página de inicio. */
     val homeUrl: String get() = "http://127.0.0.1:${server.listeningPort}/$key/"
 
     /**
@@ -88,6 +113,8 @@ class WebAnimeEditor(
             session.parseBody(HashMap())
             fun field(name: String) = session.parameters[name]?.firstOrNull()
             val hidden = field("ocultos").orEmpty().split(',').filter { it.isNotEmpty() }.toSet()
+            // Tras guardar, la lista vuelve a comprobar sus datos
+            checked.clear()
             save(Changes(hidden, field("nombre")?.trim(), field("mal")?.toIntOrNull()))
         }.getOrElse { "No se pudo guardar: ${it.message}" }
         return newFixedLengthResponse(Status.OK, "text/plain; charset=utf-8", message)
@@ -96,15 +123,127 @@ class WebAnimeEditor(
     private fun respond(uri: String): Response {
         if (!uri.startsWith("/$key/")) return newFixedLengthResponse(Status.NOT_FOUND, "text/plain", "No encontrado")
         val path = uri.removePrefix("/$key/")
+        if (path.startsWith("saved/")) return savedPart(path.removePrefix("saved/"))
         val (title, content) = runCatching {
             when {
                 path.startsWith("links/") -> render(linkPages[path.removePrefix("links/")], ::linkList)
                 path.startsWith("anime/") -> render(editPages[path.removePrefix("anime/")], ::editForm)
-                else -> "Lista de guardados" to "<h3>Lista de guardados</h3>"
+                path == "saved" -> "Enlaces guardados" to savedPage()
+                path == "add" -> "Añadir" to soon("Añadir")
+                path == "backup" -> "Exportar e importar" to soon("Exportar e importar")
+                else -> escape(service) to homeMenu()
             }
         }.getOrElse { "Error" to "<p>No se pudo cargar: ${escape(it.message.orEmpty())}</p>" }
         return newFixedLengthResponse(Status.OK, "text/html; charset=utf-8", page(title, content))
     }
+
+    private fun homeMenu(): String = """
+        <a class="boton" href="add">Añadir</a>
+        <a class="boton" href="saved">Enlaces guardados</a>
+        <a class="boton" href="backup">Exportar e importar</a>
+    """
+
+    private val back = """<p><a href="./">‹ Inicio</a></p>"""
+
+    private fun soon(title: String): String = "$back<h3>$title</h3><p>Disponible pronto.</p>"
+
+    private fun savedPage(): String {
+        savedItems = saved().sortedBy { it.title.lowercase() }
+        val children = savedItems.withIndex().groupBy { it.value.parent }
+        val rows = savedRows(children[null].orEmpty(), children)
+        return """
+            $back
+            <h3>Enlaces guardados (${savedItems.count { it.parent == null }})</h3>
+            $rows
+            <script>
+            function leer(ruta) {
+              return fetch(ruta).then(function (r) {
+                var revisar = r.headers.get('X-Revisar');
+                return r.text().then(function (t) {
+                  if (!r.ok) throw new Error(t);
+                  return { texto: t, revisar: revisar };
+                });
+              });
+            }
+            // Muestra lo guardado y, si toca, comprueba de fondo si cambió
+            function cargar(caja, ruta) {
+              return leer(ruta).then(function (actual) {
+                caja.innerHTML = actual.texto;
+                if (!actual.revisar) return;
+                leer(ruta + '/nuevo').then(function (nuevo) {
+                  if (nuevo.texto === actual.texto) return;
+                  var boton = document.createElement('button');
+                  boton.textContent = 'Hay cambios: actualizar';
+                  boton.onclick = function () { caja.innerHTML = nuevo.texto; };
+                  caja.insertBefore(boton, caja.firstChild);
+                }).catch(function () {});
+              }).catch(function (e) {
+                caja.textContent = e.message;
+              });
+            }
+            document.addEventListener('toggle', function (e) {
+              var menu = e.target;
+              if (!menu.classList.contains('guardado') || !menu.open || menu.dataset.cargado) return;
+              menu.dataset.cargado = '1';
+              var base = 'saved/' + menu.dataset.i + '/';
+              // Primero los episodios; los enlaces después, para que no compitan
+              cargar(menu.querySelector('[data-parte=eps]'), base + 'eps').then(function () {
+                cargar(menu.querySelector('[data-parte=links]'), base + 'links');
+              });
+            }, true);
+            </script>
+        """
+    }
+
+    // Cada guardado lleva dentro lo que salió de él; las partes de una división van juntas
+    private fun savedRows(items: List<IndexedValue<Saved>>, children: Map<String?, List<IndexedValue<Saved>>>): String = items.groupBy { it.value.family ?: it.value.key }.values.joinToString("") { members ->
+        val rows = members.joinToString("") { (index, item) ->
+            """
+            <details class="guardado" data-i="$index">
+              <summary>${escape(item.title)} <small>${escape(item.type)}</small></summary>
+              ${item.summary.joinToString("") { "<p>${escape(it)}</p>" }}
+              <div class="parte" data-parte="eps">Contando episodios...</div>
+              <details class="enlaces">
+                <summary>Enlaces</summary>
+                <div class="parte" data-parte="links">Cargando...</div>
+              </details>
+              ${savedRows(children[item.key].orEmpty(), children)}
+            </details>
+            """
+        }
+        if (members.size < 2) {
+            rows
+        } else {
+            "<details class=\"familia\"><summary>${escape(members[0].value.title)} <small>dividido en ${members.size}</small></summary>$rows</details>"
+        }
+    }
+
+    // Una parte del menú desplegado: "posición/info" o "posición/links", con "/nuevo" para no usar la caché
+    private fun savedPart(path: String): Response {
+        val parts = path.split('/')
+        val item = parts[0].toIntOrNull()?.let(savedItems::getOrNull)
+            ?: return fragment(Status.NOT_FOUND, "Vuelve a abrir la lista")
+        val part = parts.getOrNull(1).orEmpty()
+        val cacheKey = "$part:${item.key}"
+        val stored = cache.getString(cacheKey, null)
+        if (stored != null && parts.size == 2) {
+            return fragment(Status.OK, stored).apply { if (!checked.containsKey(cacheKey)) addHeader("X-Revisar", "1") }
+        }
+        return runCatching {
+            val fresh = if (part == "links") {
+                item.links().joinToString("") {
+                    "<p><a href=\"${escape(it.url)}\">${escape(it.name)}</a><br><small>${escape(it.url)}</small></p>"
+                }
+            } else {
+                item.details().joinToString("") { "<p>${escape(it)}</p>" }
+            }
+            cache.edit().putString(cacheKey, fresh).apply()
+            checked[cacheKey] = true
+            fragment(Status.OK, fresh)
+        }.getOrElse { fragment(Status.INTERNAL_ERROR, "No se pudo cargar: ${it.message.orEmpty()}") }
+    }
+
+    private fun fragment(status: Status, html: String): Response = newFixedLengthResponse(status, "text/html; charset=utf-8", html)
 
     // Devuelve el título, ya escapado, y el contenido de la página
     private fun render(page: Page?, body: (String, List<Link>) -> String): Pair<String, String> {
@@ -277,6 +416,8 @@ class WebAnimeEditor(
             input[type=checkbox]{width:20px;height:20px;margin:0;vertical-align:middle}
             .texto,textarea{box-sizing:border-box;width:100%;padding:12px;background:#222;color:#eee;border:1px solid #555}
             button{display:block;width:100%;padding:14px;margin:8px 0}
+            .boton{display:block;padding:16px;margin:12px 0;background:#222;border:1px solid #555;text-align:center;text-decoration:none}
+            .guardado{border-bottom:1px solid #333;padding:12px 0}.enlaces{margin:12px 0}.familia{border-bottom:1px solid #333;padding:12px 0}.guardado .guardado,.familia .guardado{margin-left:16px}
             .mal{margin:20px 0}.mal summary{padding:8px 0}
             .ficha{display:flex;align-items:center;gap:10px}.ficha img{width:48px}
             input[type=radio]{width:20px;height:20px;margin:0}
