@@ -880,7 +880,7 @@ abstract class MediaFireSrc :
 
     // La url interna no es una ruta del sitio (ver formatos arriba): la del webview se
     // reconstruye según el tipo de entrada.
-    override fun getAnimeUrl(anime: SAnime): String = if (webEditor) editorPage.animeUrl(anime.title) else siteUrl(anime)
+    override fun getAnimeUrl(anime: SAnime): String = if (webEditor) editorPage.animeUrl(animeId(anime.url), anime.title, { editorLinks(anime) }) { saveHidden(anime, it) } else siteUrl(anime)
 
     override fun getEpisodeUrl(episode: SEpisode): String = "$SITE_URL/file/${episode.url.split("::").getOrElse(1) { "" }}"
 
@@ -899,25 +899,58 @@ abstract class MediaFireSrc :
         // Las partes de un grupo dividido comparten enlaces: se listan solo sus episodios
         if (groups.store.range(id) != null) return editorPage.linksUrl(id, anime.title) { partLinks(anime, id) }
         if (links.size < 2) return links.firstOrNull() ?: SITE_URL
-        return editorPage.linksUrl(id, anime.title) { links.mapNotNull(::editorLink) }
+        return editorPage.linksUrl(id, anime.title) { links.mapNotNull { editorLink(it) } }
     }
 
     private fun partLinks(anime: SAnime, id: String): List<WebAnimeEditor.Link> = runCatching {
-        listGroupEpisodes(anime, id).asReversed().map {
+        val hidden = hiddenEpisodes(anime)
+        listGroupEpisodes(anime, id).asReversed().filterNot { fileKey(it) in hidden }.map {
             WebAnimeEditor.Link(it.name, "$SITE_URL/file/${it.url.split("::")[1]}")
         }
     }.getOrDefault(emptyList())
 
-    private fun editorLink(url: String): WebAnimeEditor.Link? = when (val link = extractor.parseLink(url)) {
-        is MediaFireLink.File -> WebAnimeEditor.Link(
-            runCatching { resolveFileName(link.quickkey, link.filename) }.getOrDefault(link.quickkey),
-            "$SITE_URL/file/${link.quickkey}",
-        )
-        is MediaFireLink.Folder -> WebAnimeEditor.Link(
-            runCatching { extractor.fetchFolderName(link.key) }.getOrNull()?.ifBlank { null } ?: link.key,
-            "$SITE_URL/folder/${link.key}",
-        )
-        null -> null
+    private fun editorLink(url: String, episodes: List<WebAnimeEditor.Episode> = emptyList()): WebAnimeEditor.Link? {
+        val (name, type, key) = when (val link = extractor.parseLink(url)) {
+            is MediaFireLink.File -> Triple(
+                runCatching { resolveFileName(link.quickkey, link.filename) }.getOrDefault(link.quickkey),
+                "file",
+                link.quickkey,
+            )
+            is MediaFireLink.Folder -> Triple(
+                runCatching { extractor.fetchFolderName(link.key) }.getOrNull()?.ifBlank { null } ?: link.key,
+                "folder",
+                link.key,
+            )
+            null -> return null
+        }
+        return WebAnimeEditor.Link(name, "$SITE_URL/$type/$key", savedEntryId("$type::$key"), episodes)
+    }
+
+    private fun fileKey(episode: SEpisode): String = episode.url.split("::").getOrElse(1) { "" }
+
+    private fun hiddenEpisodes(anime: SAnime): Set<String> = preferences.getStringSet("webview_anime_skip_${animeId(anime.url)}", null).orEmpty()
+
+    private fun saveHidden(anime: SAnime, hidden: Set<String>): String {
+        preferences.edit().putStringSet("webview_anime_skip_${animeId(anime.url)}", hidden).apply()
+        return "Guardado. Vuelve al anime y desliza para actualizar"
+    }
+
+    // Los episodios de la app, incluidos los ocultos, repartidos entre los enlaces que los aportan
+    private fun editorLinks(anime: SAnime): List<WebAnimeEditor.Link> {
+        val hidden = hiddenEpisodes(anime)
+        val episodes = listEpisodes(anime).asReversed()
+        fun rows(list: List<SEpisode>) = list.map {
+            WebAnimeEditor.Episode(it.name, fileKey(it), fileKey(it) !in hidden)
+        }
+        val ref = parseAnimeUrl(anime.url)
+        if (ref !is AnimeUrlRef.Group) return listOfNotNull(editorLink(siteUrl(anime), rows(episodes)))
+        // El listado de arriba ya anotó de qué enlace sale cada archivo
+        val bySource = episodes.groupBy { groups.sourceOf(fileKey(it)) }
+        val isPart = groups.store.range(ref.id) != null
+        return groups.store.links(ref.id).mapNotNull { url ->
+            val own = bySource[url].orEmpty()
+            if (isPart && own.isEmpty()) null else editorLink(url, rows(own))
+        }
     }
 
     override suspend fun fetchAnimeUpdate(
@@ -979,7 +1012,10 @@ abstract class MediaFireSrc :
         return malEpisodeLabel((resolution as? MalResolution.Matched)?.mal)
     }
 
-    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) { listEpisodes(anime) }
+    private suspend fun fetchEpisodes(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) {
+        val hidden = hiddenEpisodes(anime)
+        listEpisodes(anime).filterNot { fileKey(it) in hidden }
+    }
 
     // Bloqueante (consulta MediaFire): se llama desde Dispatchers.IO.
     private fun listEpisodes(anime: SAnime): List<SEpisode> {

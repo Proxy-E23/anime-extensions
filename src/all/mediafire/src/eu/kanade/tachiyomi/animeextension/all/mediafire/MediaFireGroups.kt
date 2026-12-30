@@ -4,6 +4,7 @@ import aniyomi.lib.filenameutils.FansubUtils
 import aniyomi.lib.mediafireextractor.MediaFireExtractor
 import aniyomi.lib.mediafireextractor.MediaFireFolderEntry
 import aniyomi.lib.mediafireextractor.MediaFireLink
+import java.util.concurrent.ConcurrentHashMap
 
 /** Lee de MediaFire los archivos de un grupo. Es bloqueante: se llama desde Dispatchers.IO. */
 class MediaFireGroups(
@@ -13,16 +14,22 @@ class MediaFireGroups(
     private val fileName: (MediaFireLink.File) -> String,
 ) {
 
-    class GroupFile(val file: MediaFireFolderEntry, val fansub: String?)
+    class GroupFile(val file: MediaFireFolderEntry, val fansub: String?, val source: String)
+
+    private val sources = ConcurrentHashMap<String, String>()
+
+    /** Enlace del que salió un archivo en la última lectura. */
+    fun sourceOf(quickkey: String): String? = sources[quickkey]
 
     /** Videos de todos los enlaces, sin repetir archivos; el fansub se detecta por enlace. */
     fun files(id: String): List<GroupFile> = store.links(id)
         .flatMap { url ->
             val files = filesOf(url)
             val fansub = FansubUtils.detect(files.map { it.filename })
-            files.map { GroupFile(it, fansub) }
+            files.map { GroupFile(it, fansub, url) }
         }
         .distinctBy { it.file.quickkey }
+        .onEach { sources[it.file.quickkey] = it.source }
 
     private fun filesOf(url: String): List<MediaFireFolderEntry> = when (val link = extractor.parseLink(url)) {
         is MediaFireLink.File -> listOf(MediaFireFolderEntry(link.quickkey, fileName(link), ""))
