@@ -86,6 +86,7 @@ class WebAnimeEditor(
         val title: String,
         val links: () -> List<Link>,
         val save: ((Changes) -> String)? = null,
+        val extract: ((List<String>) -> String)? = null,
     )
 
     private val linkPages = ConcurrentHashMap<String, Page>()
@@ -116,10 +117,16 @@ class WebAnimeEditor(
 
     /**
      * Edición de un anime. [links] se consulta al abrir la página, fuera del hilo principal,
-     * y [save] recibe los cambios al pulsar Aplicar.
+     * [save] recibe los cambios al pulsar Aplicar y [extract], si el anime lo permite, los episodios a separar.
      */
-    fun animeUrl(id: String, title: String, links: () -> List<Link>, save: (Changes) -> String): String {
-        editPages[id] = Page(title, links, save)
+    fun animeUrl(
+        id: String,
+        title: String,
+        links: () -> List<Link>,
+        save: (Changes) -> String,
+        extract: ((List<String>) -> String)? = null,
+    ): String {
+        editPages[id] = Page(title, links, save, extract)
         return homeUrl + "anime/" + Uri.encode(id)
     }
 
@@ -132,6 +139,7 @@ class WebAnimeEditor(
     // Guarda lo que envía el botón Aplicar y responde con un mensaje
     private fun saveChanges(session: IHTTPSession): Response {
         val prefix = "/$key/anime/"
+        var status = Status.OK
         val message = runCatching {
             val page = editPages[session.uri.removePrefix(prefix)].takeIf { session.uri.startsWith(prefix) }
             val save = page?.save ?: return@runCatching "Vuelve a abrir la página desde el anime"
@@ -140,9 +148,19 @@ class WebAnimeEditor(
             val hidden = field("ocultos").orEmpty().split(',').filter { it.isNotEmpty() }.toSet()
             // Tras guardar, la lista vuelve a comprobar sus datos
             checked.clear()
-            save(Changes(hidden, field("nombre")?.trim(), field("mal")?.toIntOrNull()))
-        }.getOrElse { "No se pudo guardar: ${it.message}" }
-        return newFixedLengthResponse(Status.OK, "text/plain; charset=utf-8", message)
+            val separate = field("separar")
+            if (separate == null) {
+                save(Changes(hidden, field("nombre")?.trim(), field("mal")?.toIntOrNull()))
+            } else {
+                val extract = checkNotNull(page?.extract) { "este anime no permite separar episodios" }
+                cache.edit().apply { cache.all.keys.filter { it.startsWith("eps:") }.forEach { remove(it) } }.apply()
+                extract(separate.split(',').filter { it.isNotEmpty() })
+            }
+        }.getOrElse {
+            status = Status.INTERNAL_ERROR
+            "No se pudo completar: ${it.message}"
+        }
+        return newFixedLengthResponse(status, "text/plain; charset=utf-8", message)
     }
 
     // Aplica una acción a lo marcado, que llega como posiciones de la última lista
@@ -176,7 +194,10 @@ class WebAnimeEditor(
         val (title, content) = runCatching {
             when {
                 path.startsWith("links/") -> render(linkPages[path.removePrefix("links/")], ::linkList)
-                path.startsWith("anime/") -> render(editPages[path.removePrefix("anime/")], ::editForm)
+                path.startsWith("anime/") -> {
+                    val page = editPages[path.removePrefix("anime/")]
+                    render(page) { title, links -> editForm(title, links, page?.extract != null) }
+                }
                 path == "saved" -> "Enlaces guardados" to savedPage()
                 path == "add" -> "Añadir" to addPage()
                 path == "hidden" -> "Papelera" to hiddenPage()
@@ -601,7 +622,8 @@ class WebAnimeEditor(
             </script>
     """
 
-    private fun editForm(title: String, links: List<Link>): String {
+    private fun editForm(title: String, links: List<Link>, canExtract: Boolean): String {
+        val separate = if (canExtract && links.sumOf { it.episodes.size } > 1) separateSection() else ""
         val rows = links.joinToString("", transform = ::linkRow)
         return """
             <h3>Editar anime</h3>
@@ -612,6 +634,7 @@ class WebAnimeEditor(
               <div id="resultados"></div>
               <input id="manual" class="texto" placeholder="O pega el ID o enlace de MyAnimeList">
             </details>
+            $separate
             $rows
             <button onclick="aplicar()">Aplicar</button>
             <button onclick="copiar()">Copiar enlaces</button>
@@ -665,6 +688,89 @@ class WebAnimeEditor(
             </script>
         """
     }
+
+    // Separar usa las mismas casillas, desmarcadas mientras dura el modo
+    private fun separateSection(): String = """
+        <button id="modoSeparar">Separar episodios</button>
+        <div id="panelSeparar" hidden>
+          <p>Útil cuando una carpeta reúne varias películas u OVA y quieres que cada una sea un anime aparte.
+          Marca solo los que quieras separar.</p>
+          <button id="confirmarSeparar">Separar marcados</button>
+          <button id="cancelarSeparar">Cancelar</button>
+          <div id="confirmaSeparar"></div>
+        </div>
+        <p id="avisoSeparar"></p>
+        <script>
+        (function () {
+          var previas = [];
+          var ocultos = [];
+          var boton = document.getElementById('modoSeparar');
+          var panel = document.getElementById('panelSeparar');
+          var caja = document.getElementById('confirmaSeparar');
+          var aviso = document.getElementById('avisoSeparar');
+          function episodios() {
+            return Array.from(document.querySelectorAll('.ep'));
+          }
+          // Las casillas de enlace y los botones de guardar no aplican en este modo
+          function resto(oculto) {
+            document.querySelectorAll('.enlace, button[onclick="aplicar()"], button[onclick="copiar()"], #salida')
+              .forEach(function (n) { n.style.display = oculto ? 'none' : ''; });
+          }
+          function salir() {
+            episodios().forEach(function (c, i) { c.checked = previas[i]; });
+            ocultos.forEach(function (n) { n.hidden = true; });
+            resto(false);
+            caja.textContent = '';
+            panel.hidden = true;
+            boton.hidden = false;
+          }
+          boton.onclick = function () {
+            previas = episodios().map(function (c) { return c.checked; });
+            episodios().forEach(function (c) { c.checked = false; });
+            ocultos = Array.from(document.querySelectorAll('.fila label[hidden]'));
+            ocultos.forEach(function (n) { n.hidden = false; });
+            document.querySelectorAll('.fila details').forEach(function (d) { d.open = true; });
+            resto(true);
+            aviso.textContent = '';
+            panel.hidden = false;
+            boton.hidden = true;
+          };
+          document.getElementById('cancelarSeparar').onclick = salir;
+          document.getElementById('confirmarSeparar').onclick = function () {
+            var marcados = episodios().filter(function (c) { return c.checked; });
+            caja.textContent = '';
+            if (!marcados.length || marcados.length === episodios().length) {
+              caja.textContent = 'Marca al menos uno y deja al menos otro sin marcar';
+              return;
+            }
+            var lista = document.createElement('p');
+            lista.textContent = 'Se separarán: ' + marcados.map(function (c) { return c.parentNode.textContent.trim(); }).join(', ');
+            var seguir = document.createElement('button');
+            seguir.textContent = 'Continuar';
+            seguir.onclick = function () {
+              seguir.disabled = true;
+              var datos = new URLSearchParams({ separar: marcados.map(function (c) { return c.value; }).join(',') });
+              fetch(location.href, { method: 'POST', body: datos })
+                .then(function (r) {
+                  return r.text().then(function (t) {
+                    if (!r.ok) throw new Error(t);
+                    salir();
+                    marcados.forEach(function (c) { c.parentNode.remove(); });
+                    boton.hidden = true;
+                    aviso.textContent = t;
+                  });
+                })
+                .catch(function (e) {
+                  seguir.disabled = false;
+                  lista.textContent = e.message;
+                });
+            };
+            caja.appendChild(lista);
+            caja.appendChild(seguir);
+          };
+        })();
+        </script>
+    """
 
     // La casilla queda fuera de <details> para que marcarla no abra el menú
     private fun linkRow(link: Link): String {

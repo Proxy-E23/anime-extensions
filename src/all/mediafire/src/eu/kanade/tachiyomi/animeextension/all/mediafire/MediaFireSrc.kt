@@ -892,7 +892,7 @@ abstract class MediaFireSrc :
 
     // La url interna no es una ruta del sitio (ver formatos arriba): la del webview se
     // reconstruye según el tipo de entrada.
-    override fun getAnimeUrl(anime: SAnime): String = if (webEditor) editorPage.animeUrl(animeId(anime.url), anime.title, { editorLinks(anime) }) { saveEdits(anime, it) } else siteUrl(anime)
+    override fun getAnimeUrl(anime: SAnime): String = if (webEditor) editorPage.animeUrl(animeId(anime.url), anime.title, { editorLinks(anime) }, { saveEdits(anime, it) }, extractAction(anime)) else siteUrl(anime)
 
     override fun getEpisodeUrl(episode: SEpisode): String = "$SITE_URL/file/${episode.url.split("::").getOrElse(1) { "" }}"
 
@@ -920,6 +920,22 @@ abstract class MediaFireSrc :
             WebAnimeEditor.Link(it.name, "$SITE_URL/file/${it.url.split("::")[1]}")
         }
     }.getOrDefault(emptyList())
+
+    // Solo una carpeta permite separar archivos, igual que "ID::extraer"
+    private fun extractAction(anime: SAnime): ((List<String>) -> String)? {
+        val folder = when (val ref = parseAnimeUrl(anime.url)) {
+            is AnimeUrlRef.RootFolder -> (extractor.parseLink(ref.entryUrl) as? MediaFireLink.Folder)?.key
+            is AnimeUrlRef.ExpandedFolder -> ref.key
+            else -> null
+        } ?: return null
+        return { keys ->
+            val files = groups.walk(folder, 0).sortedBy { it.filename.lowercase() }
+            val numbers = files.indices.filter { files[it].quickkey in keys }.map { it + 1 }
+            check(numbers.isNotEmpty()) { "no encontré esos archivos en la carpeta" }
+            runBlocking { extractFiles("ID=${animeId(anime.url)}", numbers.joinToString(",")) }
+            "Separados ${numbers.size}. Actualiza el catálogo y desliza en este anime"
+        }
+    }
 
     private fun editorLink(url: String, episodes: List<WebAnimeEditor.Episode> = emptyList()): WebAnimeEditor.Link? {
         val (name, type, key) = when (val link = extractor.parseLink(url)) {
