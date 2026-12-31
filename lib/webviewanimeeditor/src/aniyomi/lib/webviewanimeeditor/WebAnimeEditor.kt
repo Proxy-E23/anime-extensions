@@ -31,6 +31,7 @@ class WebAnimeEditor(
     private val hiddenItems: () -> List<Hidden> = { emptyList() },
     private val restore: (List<String>) -> Unit = {},
     private val purge: (List<String>, Boolean) -> Unit = { _, _ -> },
+    private val add: (List<String>, String, Int?) -> String = { _, _, _ -> "" },
 ) {
     /** Un anime guardado. [key] identifica su caché; [details] y [links] se consultan al desplegarlo. */
     class Saved(
@@ -102,6 +103,7 @@ class WebAnimeEditor(
                     purge(keys, session.parameters["conservar"]?.firstOrNull() == "1")
                 }
                 session.uri == "/$key/hidden/restore" -> change(session, { shownHidden.getOrNull(it)?.key }, restore)
+                session.uri == "/$key/add" -> addLinks(session)
                 else -> saveChanges(session)
             }
         }.apply { start() }
@@ -156,6 +158,17 @@ class WebAnimeEditor(
         fragment(Status.OK, "Listo")
     }.getOrElse { fragment(Status.INTERNAL_ERROR, "No se pudo: ${it.message.orEmpty()}") }
 
+    // Agrega o agrupa lo que envía la página Añadir
+    private fun addLinks(session: IHTTPSession): Response = runCatching {
+        session.parseBody(HashMap())
+        fun field(name: String) = session.parameters[name]?.firstOrNull().orEmpty()
+        val links = field("enlaces").split(',').filter { it.isNotBlank() }
+        check(links.isNotEmpty()) { "Escribe al menos un enlace" }
+        val message = add(links, field("nombre").trim(), field("mal").toIntOrNull())
+        checked.clear()
+        fragment(Status.OK, message)
+    }.getOrElse { fragment(Status.INTERNAL_ERROR, it.message.orEmpty()) }
+
     private fun respond(uri: String): Response {
         if (!uri.startsWith("/$key/")) return newFixedLengthResponse(Status.NOT_FOUND, "text/plain", "No encontrado")
         val path = uri.removePrefix("/$key/")
@@ -165,7 +178,7 @@ class WebAnimeEditor(
                 path.startsWith("links/") -> render(linkPages[path.removePrefix("links/")], ::linkList)
                 path.startsWith("anime/") -> render(editPages[path.removePrefix("anime/")], ::editForm)
                 path == "saved" -> "Enlaces guardados" to savedPage()
-                path == "add" -> "Añadir" to soon("Añadir")
+                path == "add" -> "Añadir" to addPage()
                 path == "hidden" -> "Papelera" to hiddenPage()
                 path == "backup" -> "Exportar e importar" to soon("Exportar e importar")
                 else -> escape(service) to homeMenu()
@@ -191,8 +204,9 @@ class WebAnimeEditor(
         val rows = savedRows(children[null].orEmpty(), children)
         return """
             $back
-            <h3>Enlaces guardados (${savedItems.count { it.parent == null }})</h3>
-            $rows
+            <h3>Enlaces guardados (${savedItems.count { it.parent == null }}) <span id="lupa">🔍</span></h3>
+            <input id="busqueda" class="texto" placeholder="Buscar por nombre" hidden>
+            <div id="lista">$rows</div>
             <button id="borrar">Enviar a la papelera</button>
             <div id="confirma"></div>
             $helpers
@@ -200,6 +214,42 @@ class WebAnimeEditor(
             function titulo(menu) {
               return menu.querySelector('summary').firstChild.textContent.trim();
             }
+            function limpio(texto) {
+              return texto.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+            }
+            // Muestra las coincidencias y abre los menús que las contienen
+            function filtrar(caja, texto, heredado) {
+              var hay = false;
+              caja.querySelectorAll(':scope > .fila, :scope > .familia').forEach(function (nodo) {
+                var menu = nodo.classList.contains('fila') ? nodo.querySelector(':scope > .guardado') : nodo;
+                var propio = heredado || limpio(titulo(menu)).includes(texto);
+                var dentro = filtrar(menu, texto, texto !== '' && propio);
+                nodo.style.display = propio || dentro ? '' : 'none';
+                if (texto && dentro && !propio && !menu.open) {
+                  menu.open = true;
+                  menu.dataset.abierto = '1';
+                }
+                if (!texto && menu.dataset.abierto) {
+                  menu.open = false;
+                  delete menu.dataset.abierto;
+                }
+                hay = hay || propio || dentro;
+              });
+              return hay;
+            }
+            var busqueda = document.getElementById('busqueda');
+            busqueda.oninput = function () {
+              filtrar(document.getElementById('lista'), limpio(busqueda.value.trim()), false);
+            };
+            document.getElementById('lupa').onclick = function () {
+              busqueda.hidden = !busqueda.hidden;
+              if (busqueda.hidden) {
+                busqueda.value = '';
+                busqueda.oninput();
+              } else {
+                busqueda.focus();
+              }
+            };
             // Antes de borrar se muestra qué se va y qué se queda
             document.getElementById('borrar').onclick = function () {
               var marcados = elegidos();
@@ -254,6 +304,95 @@ class WebAnimeEditor(
             </script>
         """
     }
+
+    private fun addPage(): String = """
+        $back
+        <h3>Añadir</h3>
+        <p>URL o ID</p>
+        <div id="campos"></div>
+        <button onclick="campo().focus()">+ Otro enlace</button>
+        <p>Nombre (obligatorio para agrupar)</p>
+        <input id="nombre" class="texto">
+        <details class="mal">
+          <summary>🔍 MyAnimeList</summary>
+          <button onclick="buscar()">Buscar con el nombre de arriba</button>
+          <div id="resultados"></div>
+          <input id="manual" class="texto" placeholder="O pega el ID o enlace de MyAnimeList">
+        </details>
+        <div id="lista"></div>
+        <button id="guardar">Guardar</button>
+        <button id="copiar">Copiar</button>
+        <p id="estado"></p>
+        <textarea id="salida" readonly></textarea>
+        $malHelpers
+        <script>
+        var lista = document.getElementById('lista');
+        var salida = document.getElementById('salida');
+        var estado = document.getElementById('estado');
+        var quitados = new Set();
+        function campo() {
+          var entrada = document.createElement('input');
+          entrada.className = 'texto campo';
+          entrada.oninput = revisar;
+          document.getElementById('campos').appendChild(entrada);
+          return entrada;
+        }
+        function marcados() {
+          return Array.from(lista.querySelectorAll('input:checked')).map(function (c) { return c.value; });
+        }
+        // Se pueden pegar varios en un mismo campo, separados por comas o espacios
+        function revisar() {
+          var enlaces = [];
+          document.querySelectorAll('.campo').forEach(function (c) {
+            c.value.split(/[,\s]+/).forEach(function (e) {
+              if (e && enlaces.indexOf(e) < 0) enlaces.push(e);
+            });
+          });
+          lista.textContent = '';
+          enlaces.forEach(function (enlace) {
+            var fila = document.createElement('label');
+            var casilla = document.createElement('input');
+            casilla.type = 'checkbox';
+            casilla.value = enlace;
+            casilla.checked = !quitados.has(enlace);
+            casilla.onchange = function () {
+              if (casilla.checked) quitados.delete(enlace);
+              else quitados.add(enlace);
+              salida.value = marcados().join(',');
+            };
+            fila.appendChild(casilla);
+            fila.appendChild(document.createTextNode(' ' + enlace));
+            lista.appendChild(fila);
+          });
+          salida.value = marcados().join(',');
+        }
+        document.getElementById('copiar').onclick = function () {
+          salida.select();
+          estado.textContent = document.execCommand('copy') ? 'Copiado' : 'Copia el texto del cuadro';
+        };
+        var guardar = document.getElementById('guardar');
+        guardar.onclick = function () {
+          var mal = malElegido();
+          if (mal === null) {
+            estado.textContent = 'El ID o enlace de MyAnimeList no es válido';
+            return;
+          }
+          var datos = new URLSearchParams({
+            enlaces: marcados().join(','),
+            nombre: document.getElementById('nombre').value,
+            mal: mal
+          });
+          guardar.disabled = true;
+          estado.textContent = 'Guardando...';
+          fetch('add', { method: 'POST', body: datos })
+            .then(function (r) { return r.text(); })
+            .then(function (t) { estado.textContent = t; })
+            .catch(function () { estado.textContent = 'Sin respuesta: vuelve a abrir la página'; })
+            .then(function () { guardar.disabled = false; });
+        };
+        campo();
+        </script>
+    """
 
     // Lo común a las listas con casillas
     private val helpers = """
@@ -405,47 +544,9 @@ class WebAnimeEditor(
         "<p><a href=\"${escape(it.url)}\">${escape(it.name)}</a></p>"
     }
 
-    private fun editForm(title: String, links: List<Link>): String {
-        val rows = links.joinToString("", transform = ::linkRow)
-        return """
-            <h3>Editar anime</h3>
-            <input id="nombre" class="texto" value="$title" placeholder="Vacío: vuelve al nombre original">
-            <details class="mal">
-              <summary>MyAnimeList</summary>
-              <button onclick="buscar()">Buscar con el nombre de arriba</button>
-              <div id="resultados"></div>
-              <input id="manual" class="texto" placeholder="O pega el ID o enlace de MyAnimeList">
-            </details>
-            $rows
-            <button onclick="aplicar()">Aplicar</button>
-            <button onclick="copiar()">Copiar enlaces</button>
-            <p id="estado"></p>
-            <textarea id="salida"></textarea>
+    // Búsqueda de MyAnimeList, común a las páginas de editar y añadir
+    private val malHelpers = """
             <script>
-            function avisar(texto) {
-              document.getElementById('estado').textContent = texto;
-            }
-            function aplicar() {
-              var todos = document.querySelectorAll('.ep');
-              var ocultos = Array.from(todos).filter(function (c) { return !c.checked; });
-              if (todos.length && ocultos.length === todos.length) {
-                avisar('Deja al menos un episodio marcado');
-                return;
-              }
-              var datos = new URLSearchParams({ ocultos: ocultos.map(function (c) { return c.value; }).join(',') });
-              var nombre = document.getElementById('nombre');
-              if (nombre.value !== nombre.defaultValue) datos.append('nombre', nombre.value);
-              var mal = malElegido();
-              if (mal === null) {
-                avisar('El ID o enlace de MyAnimeList no es válido');
-                return;
-              }
-              if (mal) datos.append('mal', mal);
-              fetch(location.href, { method: 'POST', body: datos })
-                .then(function (r) { return r.text(); })
-                .then(avisar)
-                .catch(function () { avisar('Sin respuesta: vuelve a abrir la página desde el anime'); });
-            }
             // Lo escrito a mano manda sobre la ficha marcada
             function malElegido() {
               var manual = document.getElementById('manual').value.trim();
@@ -496,6 +597,51 @@ class WebAnimeEditor(
               }).catch(function (e) {
                 caja.textContent = 'No se pudo buscar: ' + e.message;
               });
+            }
+            </script>
+    """
+
+    private fun editForm(title: String, links: List<Link>): String {
+        val rows = links.joinToString("", transform = ::linkRow)
+        return """
+            <h3>Editar anime</h3>
+            <input id="nombre" class="texto" value="$title" placeholder="Vacío: vuelve al nombre original">
+            <details class="mal">
+              <summary>MyAnimeList</summary>
+              <button onclick="buscar()">Buscar con el nombre de arriba</button>
+              <div id="resultados"></div>
+              <input id="manual" class="texto" placeholder="O pega el ID o enlace de MyAnimeList">
+            </details>
+            $rows
+            <button onclick="aplicar()">Aplicar</button>
+            <button onclick="copiar()">Copiar enlaces</button>
+            <p id="estado"></p>
+            <textarea id="salida"></textarea>
+            $malHelpers
+            <script>
+            function avisar(texto) {
+              document.getElementById('estado').textContent = texto;
+            }
+            function aplicar() {
+              var todos = document.querySelectorAll('.ep');
+              var ocultos = Array.from(todos).filter(function (c) { return !c.checked; });
+              if (todos.length && ocultos.length === todos.length) {
+                avisar('Deja al menos un episodio marcado');
+                return;
+              }
+              var datos = new URLSearchParams({ ocultos: ocultos.map(function (c) { return c.value; }).join(',') });
+              var nombre = document.getElementById('nombre');
+              if (nombre.value !== nombre.defaultValue) datos.append('nombre', nombre.value);
+              var mal = malElegido();
+              if (mal === null) {
+                avisar('El ID o enlace de MyAnimeList no es válido');
+                return;
+              }
+              if (mal) datos.append('mal', mal);
+              fetch(location.href, { method: 'POST', body: datos })
+                .then(function (r) { return r.text(); })
+                .then(avisar)
+                .catch(function () { avisar('Sin respuesta: vuelve a abrir la página desde el anime'); });
             }
             function copiar() {
               var marcados = Array.from(document.querySelectorAll('.enlace:checked'));

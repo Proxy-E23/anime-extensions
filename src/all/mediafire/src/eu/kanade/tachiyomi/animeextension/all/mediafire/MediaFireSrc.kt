@@ -54,6 +54,7 @@ import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -75,7 +76,7 @@ abstract class MediaFireSrc :
         get() = preferences.getBoolean(WEB_EDITOR_KEY, false)
 
     private val editorPage by lazy {
-        WebAnimeEditor(Injekt.get<Application>(), "MediaFire", MediaFireSrc::class.java.name.substringBeforeLast('.'), ::savedList, ::trashSaved, ::hiddenList, ::restoreHidden, ::purgeSaved)
+        WebAnimeEditor(Injekt.get<Application>(), "MediaFire", MediaFireSrc::class.java.name.substringBeforeLast('.'), ::savedList, ::trashSaved, ::hiddenList, ::restoreHidden, ::purgeSaved, ::addSaved)
     }
 
     // Anikku abre baseUrl con el botón WebView del catálogo
@@ -1026,6 +1027,19 @@ abstract class MediaFireSrc :
     private fun activeEntries(): List<MediaFirePreferences.Entry> {
         val entries = MediaFirePreferences.getEntries(preferences)
         return entries.filterNot { it.url in hiddenFolders() } + returnedEntries(entries)
+    }
+
+    // Usa los mismos filtros que "Filtrar", para agregar y agrupar igual que desde la app
+    private fun addSaved(links: List<String>, name: String, malId: Int?): String {
+        val suffix = malId?.let { "::mal=$it" }.orEmpty()
+        val filters = AnimeFilterList(
+            UrlFilter().apply { state = links.joinToString(",") + suffix },
+            NameFilter().apply { state = name },
+            StatusFilter(),
+            GroupFilter().apply { state = links.size > 1 },
+        )
+        val title = runBlocking { getSearchAnime(1, "", filters) }.animes.firstOrNull()?.title
+        return "Guardado: ${title ?: name}. Actualiza el catálogo para verlo"
     }
 
     private fun stringSet(key: String): Set<String> = preferences.getStringSet(key, null).orEmpty()
