@@ -27,6 +27,10 @@ class WebAnimeEditor(
     private val service: String,
     private val packageName: String,
     private val saved: () -> List<Saved> = { emptyList() },
+    private val trash: (List<String>) -> Unit = {},
+    private val hiddenItems: () -> List<Hidden> = { emptyList() },
+    private val restore: (List<String>) -> Unit = {},
+    private val purge: (List<String>, Boolean) -> Unit = { _, _ -> },
 ) {
     /** Un anime guardado. [key] identifica su caché; [details] y [links] se consultan al desplegarlo. */
     class Saved(
@@ -41,6 +45,17 @@ class WebAnimeEditor(
         /** Partes de una misma división. */
         val family: String? = null,
     )
+
+    /** Algo en la papelera. Con [warning] además se puede borrar definitivamente, avisando antes. */
+    class Hidden(
+        val key: String,
+        val title: String,
+        val note: String,
+        val warning: List<String> = emptyList(),
+    )
+
+    @Volatile
+    private var shownHidden: List<Hidden> = emptyList()
 
     // La última lista mostrada, para responder por posición al desplegar
     @Volatile
@@ -80,7 +95,15 @@ class WebAnimeEditor(
 
     private val server by lazy {
         object : NanoHTTPD("127.0.0.1", 0) {
-            override fun handle(session: IHTTPSession): Response = if (session.method == Method.POST) saveChanges(session) else respond(session.uri)
+            override fun handle(session: IHTTPSession): Response = when {
+                session.method != Method.POST -> respond(session.uri)
+                session.uri == "/$key/saved/delete" -> change(session, { savedItems.getOrNull(it)?.key }, trash)
+                session.uri == "/$key/hidden/delete" -> change(session, { shownHidden.getOrNull(it)?.takeIf { item -> item.warning.isNotEmpty() }?.key }) { keys ->
+                    purge(keys, session.parameters["conservar"]?.firstOrNull() == "1")
+                }
+                session.uri == "/$key/hidden/restore" -> change(session, { shownHidden.getOrNull(it)?.key }, restore)
+                else -> saveChanges(session)
+            }
         }.apply { start() }
     }
 
@@ -120,6 +143,19 @@ class WebAnimeEditor(
         return newFixedLengthResponse(Status.OK, "text/plain; charset=utf-8", message)
     }
 
+    // Aplica una acción a lo marcado, que llega como posiciones de la última lista
+    private fun change(session: IHTTPSession, keyAt: (Int) -> String?, action: (List<String>) -> Unit): Response = runCatching {
+        session.parseBody(HashMap())
+        val keys = session.parameters["indices"]?.firstOrNull().orEmpty().split(',')
+            .mapNotNull { it.toIntOrNull()?.let(keyAt) }
+        check(keys.isNotEmpty()) { "vuelve a abrir la lista" }
+        action(keys)
+        // Los conteos cambian; los enlaces guardados en caché siguen sirviendo
+        cache.edit().apply { cache.all.keys.filter { it.startsWith("eps:") }.forEach { remove(it) } }.apply()
+        checked.clear()
+        fragment(Status.OK, "Listo")
+    }.getOrElse { fragment(Status.INTERNAL_ERROR, "No se pudo: ${it.message.orEmpty()}") }
+
     private fun respond(uri: String): Response {
         if (!uri.startsWith("/$key/")) return newFixedLengthResponse(Status.NOT_FOUND, "text/plain", "No encontrado")
         val path = uri.removePrefix("/$key/")
@@ -130,6 +166,7 @@ class WebAnimeEditor(
                 path.startsWith("anime/") -> render(editPages[path.removePrefix("anime/")], ::editForm)
                 path == "saved" -> "Enlaces guardados" to savedPage()
                 path == "add" -> "Añadir" to soon("Añadir")
+                path == "hidden" -> "Papelera" to hiddenPage()
                 path == "backup" -> "Exportar e importar" to soon("Exportar e importar")
                 else -> escape(service) to homeMenu()
             }
@@ -140,6 +177,7 @@ class WebAnimeEditor(
     private fun homeMenu(): String = """
         <a class="boton" href="add">Añadir</a>
         <a class="boton" href="saved">Enlaces guardados</a>
+        <a class="boton" href="hidden">Papelera</a>
         <a class="boton" href="backup">Exportar e importar</a>
     """
 
@@ -155,7 +193,29 @@ class WebAnimeEditor(
             $back
             <h3>Enlaces guardados (${savedItems.count { it.parent == null }})</h3>
             $rows
+            <button id="borrar">Enviar a la papelera</button>
+            <div id="confirma"></div>
+            $helpers
             <script>
+            function titulo(menu) {
+              return menu.querySelector('summary').firstChild.textContent.trim();
+            }
+            // Antes de borrar se muestra qué se va y qué se queda
+            document.getElementById('borrar').onclick = function () {
+              var marcados = elegidos();
+              var caja = document.getElementById('confirma');
+              if (!marcados.length) {
+                caja.textContent = 'Marca al menos uno';
+                return;
+              }
+              var lineas = [];
+              marcados.forEach(function (c) {
+                var menu = c.parentNode.querySelector('.guardado');
+                lineas.push('• ' + titulo(menu) + ' · ' + menu.querySelector('summary small').textContent);
+              });
+              lineas.push('No se borra nada: puedes restaurarlo desde la papelera.');
+              confirmar(caja, lineas, 'saved/delete', marcados);
+            };
             function leer(ruta) {
               return fetch(ruta).then(function (r) {
                 var revisar = r.headers.get('X-Revisar');
@@ -195,10 +255,98 @@ class WebAnimeEditor(
         """
     }
 
+    // Lo común a las listas con casillas
+    private val helpers = """
+        <script>
+        function crear(etiqueta, texto) {
+          var nodo = document.createElement(etiqueta);
+          nodo.textContent = texto;
+          return nodo;
+        }
+        function elegidos() {
+          return Array.from(document.querySelectorAll('.sel:checked'));
+        }
+        function enviar(ruta, marcados, caja, conservar) {
+          var indices = marcados.map(function (c) { return c.value; }).join(',');
+          fetch(ruta, { method: 'POST', body: new URLSearchParams({ indices: indices, conservar: conservar ? '1' : '' }) })
+            .then(function (r) {
+              return r.text().then(function (t) { if (!r.ok) throw new Error(t); });
+            })
+            .then(function () { location.reload(); })
+            .catch(function (e) { caja.textContent = e.message; });
+        }
+        function confirmar(caja, lineas, ruta, marcados, opcion) {
+          caja.textContent = '';
+          caja.appendChild(crear('h3', '¿Continuar?'));
+          lineas.forEach(function (l) { caja.appendChild(crear('p', l)); });
+          var casilla = document.createElement('input');
+          casilla.type = 'checkbox';
+          if (opcion) {
+            var etiqueta = crear('label', ' ' + opcion);
+            etiqueta.insertBefore(casilla, etiqueta.firstChild);
+            caja.appendChild(etiqueta);
+          }
+          var cancelar = crear('button', 'Cancelar');
+          cancelar.onclick = function () { caja.textContent = ''; };
+          var aceptar = crear('button', 'Continuar de todos modos');
+          aceptar.onclick = function () {
+            aceptar.disabled = true;
+            enviar(ruta, marcados, caja, casilla.checked);
+          };
+          caja.appendChild(cancelar);
+          caja.appendChild(aceptar);
+          caja.scrollIntoView();
+        }
+        </script>
+    """
+
+    private fun hiddenPage(): String {
+        shownHidden = hiddenItems()
+        val rows = shownHidden.mapIndexed { index, item ->
+            val warning = item.warning.joinToString("") { "<p>${escape(it)}</p>" }
+            """
+            <label><input type="checkbox" class="sel" value="$index"> ${escape(item.title)} <small>${escape(item.note)}</small></label>
+            <div hidden>$warning</div>
+            """
+        }.joinToString("")
+        return """
+            $back
+            <h3>Papelera (${shownHidden.size})</h3>
+            $rows
+            <button id="restaurar">Restaurar marcados</button>
+            <button id="eliminar">Borrar definitivamente</button>
+            <div id="confirma"></div>
+            $helpers
+            <script>
+            var caja = document.getElementById('confirma');
+            document.getElementById('restaurar').onclick = function () {
+              if (!elegidos().length) caja.textContent = 'Marca al menos uno';
+              else enviar('hidden/restore', elegidos(), caja);
+            };
+            document.getElementById('eliminar').onclick = function () {
+              var marcados = elegidos();
+              var avisos = marcados.map(function (c) { return c.parentNode.nextElementSibling; });
+              if (!marcados.length || avisos.some(function (d) { return !d.children.length; })) {
+                caja.textContent = 'Un anime de dentro de una carpeta solo se puede restaurar';
+                return;
+              }
+              var lineas = [];
+              avisos.forEach(function (d) {
+                Array.from(d.children).forEach(function (p) { lineas.push(p.textContent); });
+              });
+              confirmar(caja, lineas, 'hidden/delete', marcados, 'Conservar lo que armé');
+            };
+            </script>
+        """
+    }
+
     // Cada guardado lleva dentro lo que salió de él; las partes de una división van juntas
     private fun savedRows(items: List<IndexedValue<Saved>>, children: Map<String?, List<IndexedValue<Saved>>>): String = items.groupBy { it.value.family ?: it.value.key }.values.joinToString("") { members ->
         val rows = members.joinToString("") { (index, item) ->
+            // La casilla queda fuera del menú para que marcarla no lo abra
+            val box = "<input type=\"checkbox\" class=\"sel\" value=\"$index\">"
             """
+            <div class="fila">$box
             <details class="guardado" data-i="$index">
               <summary>${escape(item.title)} <small>${escape(item.type)}</small></summary>
               ${item.summary.joinToString("") { "<p>${escape(it)}</p>" }}
@@ -209,6 +357,7 @@ class WebAnimeEditor(
               </details>
               ${savedRows(children[item.key].orEmpty(), children)}
             </details>
+            </div>
             """
         }
         if (members.size < 2) {
@@ -417,7 +566,7 @@ class WebAnimeEditor(
             .texto,textarea{box-sizing:border-box;width:100%;padding:12px;background:#222;color:#eee;border:1px solid #555}
             button{display:block;width:100%;padding:14px;margin:8px 0}
             .boton{display:block;padding:16px;margin:12px 0;background:#222;border:1px solid #555;text-align:center;text-decoration:none}
-            .guardado{border-bottom:1px solid #333;padding:12px 0}.enlaces{margin:12px 0}.familia{border-bottom:1px solid #333;padding:12px 0}.guardado .guardado,.familia .guardado{margin-left:16px}
+            .guardado{border-bottom:1px solid #333;padding:12px 0}.fila>.sel{margin-top:14px}.enlaces{margin:12px 0}.familia{border-bottom:1px solid #333;padding:12px 0}.guardado .guardado,.familia .guardado{margin-left:16px}
             .mal{margin:20px 0}.mal summary{padding:8px 0}
             .ficha{display:flex;align-items:center;gap:10px}.ficha img{width:48px}
             input[type=radio]{width:20px;height:20px;margin:0}
