@@ -1,0 +1,13 @@
+body{background:#111;color:#eee;font-family:sans-serif;margin:0;padding:16px;word-break:break-word}
+header{display:flex;align-items:center;gap:12px;border-bottom:1px solid #333;padding-bottom:12px}
+small{color:#999}a{color:#6cb6ff}
+.fila{display:flex;align-items:flex-start;gap:12px;margin:16px 0}
+details{flex:1}summary{cursor:pointer}label{display:block;margin:12px 0}
+input[type=checkbox]{width:20px;height:20px;margin:0;vertical-align:middle}
+.texto,textarea{box-sizing:border-box;width:100%;padding:12px;background:#222;color:#eee;border:1px solid #555}
+button{display:block;width:100%;padding:14px;margin:8px 0}
+.boton{display:block;padding:16px;margin:12px 0;background:#222;border:1px solid #555;text-align:center;text-decoration:none}
+.guardado{border-bottom:1px solid #333;padding:12px 0}.fila>.sel{margin-top:14px}.enlaces{margin:12px 0}.familia{border-bottom:1px solid #333;padding:12px 0}.guardado .guardado,.familia .guardado{margin-left:16px}
+.mal{margin:20px 0}.mal summary{padding:8px 0}
+.ficha{display:flex;align-items:center;gap:10px}.ficha img{width:48px}
+input[type=radio]{width:20px;height:20px;margin:0}
