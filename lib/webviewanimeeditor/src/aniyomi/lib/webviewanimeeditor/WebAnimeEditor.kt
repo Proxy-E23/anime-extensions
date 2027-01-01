@@ -29,7 +29,7 @@ class WebAnimeEditor(
     private val saved: () -> List<Saved> = { emptyList() },
     private val trash: (List<String>) -> Unit = {},
     private val hiddenItems: () -> List<Hidden> = { emptyList() },
-    private val restore: (List<String>) -> Unit = {},
+    private val restore: (List<String>, String, String, Int?) -> Unit = { _, _, _, _ -> },
     private val purge: (List<String>, Boolean) -> Unit = { _, _ -> },
     private val add: (List<String>, String, Int?) -> String = { _, _, _ -> "" },
 ) {
@@ -47,12 +47,18 @@ class WebAnimeEditor(
         val family: String? = null,
     )
 
+    /** Dónde se puede restaurar un episodio sin asignar. */
+    class Target(val id: String, val label: String)
+
     /** Algo en la papelera. Con [warning] además se puede borrar definitivamente, avisando antes. */
     class Hidden(
         val key: String,
         val title: String,
         val note: String,
         val warning: List<String> = emptyList(),
+        /** Con destinos, al restaurar se pregunta a cuál; [group] junta los de una misma división. */
+        val targets: List<Target> = emptyList(),
+        val group: String = "",
     )
 
     @Volatile
@@ -113,7 +119,10 @@ class WebAnimeEditor(
                 session.uri == "/$key/hidden/delete" -> change(session, { shownHidden.getOrNull(it)?.takeIf { item -> item.warning.isNotEmpty() }?.key }) { keys ->
                     purge(keys, session.parameters["conservar"]?.firstOrNull() == "1")
                 }
-                session.uri == "/$key/hidden/restore" -> change(session, { shownHidden.getOrNull(it)?.key }, restore)
+                session.uri == "/$key/hidden/restore" -> change(session, { shownHidden.getOrNull(it)?.key }) { keys ->
+                    fun field(name: String) = session.parameters[name]?.firstOrNull().orEmpty()
+                    restore(keys, field("destino"), field("nombre").trim(), field("mal").toIntOrNull())
+                }
                 session.uri == "/$key/add" -> addLinks(session)
                 else -> saveChanges(session)
             }
@@ -455,9 +464,11 @@ class WebAnimeEditor(
         function elegidos() {
           return Array.from(document.querySelectorAll('.sel:checked'));
         }
-        function enviar(ruta, marcados, caja, conservar) {
+        function enviar(ruta, marcados, caja, conservar, destino, extra) {
           var indices = marcados.map(function (c) { return c.value; }).join(',');
-          fetch(ruta, { method: 'POST', body: new URLSearchParams({ indices: indices, conservar: conservar ? '1' : '' }) })
+          var datos = new URLSearchParams({ indices: indices, conservar: conservar ? '1' : '', destino: destino || '' });
+          Object.keys(extra || {}).forEach(function (k) { datos.append(k, extra[k]); });
+          fetch(ruta, { method: 'POST', body: datos })
             .then(function (r) {
               return r.text().then(function (t) { if (!r.ok) throw new Error(t); });
             })
@@ -493,9 +504,11 @@ class WebAnimeEditor(
         shownHidden = hiddenItems()
         val rows = shownHidden.mapIndexed { index, item ->
             val warning = item.warning.joinToString("") { "<p>${escape(it)}</p>" }
+            val targets = item.targets.joinToString("") { "<span data-valor=\"${escape(it.id)}\">${escape(it.label)}</span>" }
             """
-            <label><input type="checkbox" class="sel" value="$index"> ${escape(item.title)} <small>${escape(item.note)}</small></label>
+            <label><input type="checkbox" class="sel" value="$index" data-grupo="${escape(item.group)}"> ${escape(item.title)} <small>${escape(item.note)}</small></label>
             <div hidden>$warning</div>
+            <div hidden>$targets</div>
             """
         }.joinToString("")
         return """
@@ -506,17 +519,78 @@ class WebAnimeEditor(
             <button id="eliminar">Borrar definitivamente</button>
             <div id="confirma"></div>
             $helpers
+            $malHelpers
             <script>
             var caja = document.getElementById('confirma');
+            // El anime nuevo se puede nombrar y asignar a su ficha antes de crearlo
+            function formularioNuevo(marcados, sugerido) {
+              caja.textContent = '';
+              caja.appendChild(crear('h3', 'Anime nuevo'));
+              var nombre = document.createElement('input');
+              nombre.className = 'texto';
+              nombre.value = sugerido;
+              var menu = document.createElement('details');
+              menu.className = 'mal';
+              menu.appendChild(crear('summary', '🔍 MyAnimeList'));
+              var buscarBoton = crear('button', 'Buscar con este nombre');
+              var resultados = document.createElement('div');
+              buscarBoton.onclick = function () { buscarFicha(nombre.value, resultados, 'nuevo'); };
+              var manual = document.createElement('input');
+              manual.className = 'texto';
+              manual.placeholder = 'O pega el ID o enlace de MyAnimeList';
+              menu.appendChild(buscarBoton);
+              menu.appendChild(resultados);
+              menu.appendChild(manual);
+              var crearBoton = crear('button', 'Crear');
+              crearBoton.onclick = function () {
+                var mal = fichaElegida(manual, 'nuevo');
+                if (mal === null) {
+                  manual.value = '';
+                  manual.placeholder = 'Ese ID o enlace no es válido';
+                  return;
+                }
+                enviar('hidden/restore', marcados, caja, false, 'nuevo', { nombre: nombre.value, mal: mal });
+              };
+              var cancelar = crear('button', 'Cancelar');
+              cancelar.onclick = function () { caja.textContent = ''; };
+              [nombre, menu, crearBoton, cancelar].forEach(function (n) { caja.appendChild(n); });
+              caja.scrollIntoView();
+            }
             document.getElementById('restaurar').onclick = function () {
-              if (!elegidos().length) caja.textContent = 'Marca al menos uno';
-              else enviar('hidden/restore', elegidos(), caja);
+              var marcados = elegidos();
+              if (!marcados.length) {
+                caja.textContent = 'Marca al menos uno';
+                return;
+              }
+              var grupos = new Set(marcados.map(function (c) { return c.dataset.grupo; }));
+              if (grupos.size > 1) {
+                caja.textContent = 'Restaura por separado los episodios de cada división y el resto';
+                return;
+              }
+              if (!marcados[0].dataset.grupo) {
+                enviar('hidden/restore', marcados, caja);
+                return;
+              }
+              caja.textContent = '';
+              caja.appendChild(crear('h3', 'Restaurar en:'));
+              Array.from(marcados[0].parentNode.nextElementSibling.nextElementSibling.children).forEach(function (d) {
+                var boton = crear('button', d.textContent);
+                boton.onclick = function () {
+                  if (d.dataset.valor === 'nuevo') formularioNuevo(marcados, d.textContent.replace('Nuevo: ', ''));
+                  else enviar('hidden/restore', marcados, caja, false, d.dataset.valor);
+                };
+                caja.appendChild(boton);
+              });
+              var cancelar = crear('button', 'Cancelar');
+              cancelar.onclick = function () { caja.textContent = ''; };
+              caja.appendChild(cancelar);
+              caja.scrollIntoView();
             };
             document.getElementById('eliminar').onclick = function () {
               var marcados = elegidos();
               var avisos = marcados.map(function (c) { return c.parentNode.nextElementSibling; });
               if (!marcados.length || avisos.some(function (d) { return !d.children.length; })) {
-                caja.textContent = 'Un anime de dentro de una carpeta solo se puede restaurar';
+                caja.textContent = 'Solo los enlaces se pueden borrar: un anime de dentro o un episodio se restaura';
                 return;
               }
               var lineas = [];
@@ -980,10 +1054,6 @@ class WebAnimeEditor(
             var datos = new URLSearchParams({ partes: cuantas.value });
             var resumen = [];
             var faltan = episodios().filter(function (c) { return c.dataset.parte === undefined; });
-            if (faltan.length) {
-              caja.textContent = 'Faltan ' + faltan.length + ' episodios por asignar';
-              return;
-            }
             var nombres = partes.querySelectorAll('.nombreParte');
             var manuales = partes.querySelectorAll('.manualParte');
             for (var i = 0; i < nombres.length; i++) {
@@ -1000,6 +1070,14 @@ class WebAnimeEditor(
               resumen.push(nombres[i].value + ': ' + claves.length + ' episodios');
             }
             resumen.forEach(function (linea) { caja.appendChild(nodo('p', linea)); });
+            if (faltan.length) {
+              var cuales = faltan.map(function (c) { return c.parentNode.textContent.trim(); }).join(', ');
+              caja.appendChild(nodo('p', 'Dejas ' + faltan.length + ' sin asignar: ' + cuales +
+                '. Se ocultarán y se enviarán a la papelera; puedes restaurarlos desde allí.'));
+              var volver = nodo('button', 'Volver a revisar');
+              volver.onclick = function () { caja.textContent = ''; };
+              caja.appendChild(volver);
+            }
             var seguir = nodo('button', 'Continuar');
             seguir.onclick = function () {
               seguir.disabled = true;
