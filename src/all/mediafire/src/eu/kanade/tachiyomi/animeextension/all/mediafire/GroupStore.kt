@@ -56,7 +56,7 @@ class GroupStore(private val prefs: SharedPreferences) {
             // Si queda otra parte del mismo grupo, hereda lo que había antes de agrupar.
             val heir = family(id)?.let { family -> activeIds.firstOrNull { family(it) == family } }
             prefs.edit().remove(key(id)).remove(originKey(id, "lines")).remove(originKey(id, "hidden"))
-                .remove(rangeKey(id)).remove(familyKey(id)).apply()
+                .remove(rangeKey(id)).remove(keysKey(id)).remove(familyKey(id)).apply()
             if (heir == null) return@mapNotNull origins
             val previous = origins(heir)
             setOrigins(heir, GroupOrigins(previous.lines + origins.lines, previous.hiddenIds + origins.hiddenIds))
@@ -70,8 +70,17 @@ class GroupStore(private val prefs: SharedPreferences) {
     }
 
     fun setRange(id: String, range: IntRange?) {
-        prefs.edit().putString(rangeKey(id), range?.let { "${it.first}-${it.last}" }).apply()
+        prefs.edit().putString(rangeKey(id), range?.let { "${it.first}-${it.last}" }).remove(keysKey(id)).apply()
     }
+
+    /** Archivos elegidos a mano para una parte; null si la parte no se armó así. */
+    fun keys(id: String): Set<String>? = prefs.getStringSet(keysKey(id), null)
+
+    fun setKeys(id: String, keys: Set<String>) {
+        prefs.edit().putStringSet(keysKey(id), keys).remove(rangeKey(id)).apply()
+    }
+
+    fun isPart(id: String): Boolean = range(id) != null || keys(id) != null
 
     /** Identificador común de las partes de un mismo grupo dividido. */
     fun family(id: String): String? = prefs.getString(familyKey(id), null)
@@ -81,6 +90,8 @@ class GroupStore(private val prefs: SharedPreferences) {
     }
 
     private fun rangeKey(id: String) = "webview_anime_range_$id"
+
+    private fun keysKey(id: String) = "webview_anime_keys_$id"
 
     private fun familyKey(id: String) = "webview_anime_family_$id"
 

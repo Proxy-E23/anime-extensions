@@ -892,7 +892,7 @@ abstract class MediaFireSrc :
 
     // La url interna no es una ruta del sitio (ver formatos arriba): la del webview se
     // reconstruye según el tipo de entrada.
-    override fun getAnimeUrl(anime: SAnime): String = if (webEditor) editorPage.animeUrl(animeId(anime.url), anime.title, { editorLinks(anime) }, { saveEdits(anime, it) }, extractAction(anime)) else siteUrl(anime)
+    override fun getAnimeUrl(anime: SAnime): String = if (webEditor) editorPage.animeUrl(animeId(anime.url), anime.title, { editorLinks(anime) }, { saveEdits(anime, it) }, editTools(anime)) else siteUrl(anime)
 
     override fun getEpisodeUrl(episode: SEpisode): String = "$SITE_URL/file/${episode.url.split("::").getOrElse(1) { "" }}"
 
@@ -909,7 +909,7 @@ abstract class MediaFireSrc :
     private fun groupUrl(id: String, anime: SAnime): String {
         val links = groups.store.links(id)
         // Las partes de un grupo dividido comparten enlaces: se listan solo sus episodios
-        if (groups.store.range(id) != null) return editorPage.linksUrl(id, anime.title) { partLinks(anime, id) }
+        if (groups.store.isPart(id)) return editorPage.linksUrl(id, anime.title) { partLinks(anime, id) }
         if (links.size < 2) return links.firstOrNull() ?: SITE_URL
         return editorPage.linksUrl(id, anime.title) { links.mapNotNull { editorLink(it) } }
     }
@@ -932,9 +932,76 @@ abstract class MediaFireSrc :
             val files = groups.walk(folder, 0).sortedBy { it.filename.lowercase() }
             val numbers = files.indices.filter { files[it].quickkey in keys }.map { it + 1 }
             check(numbers.isNotEmpty()) { "no encontré esos archivos en la carpeta" }
+            val names = numbers.map { files[it - 1] }.map { resolveFileName(it.quickkey, it.filename) }
             runBlocking { extractFiles("ID=${animeId(anime.url)}", numbers.joinToString(",")) }
-            "Separados ${numbers.size}. Actualiza el catálogo y desliza en este anime"
+            "Separados:\n" + names.joinToString("\n") { "• $it" } +
+                "\nPara cambiar su nombre o ficha, entra a ese anime y abre su WebView."
         }
+    }
+
+    // Qué se puede hacer con este anime además de ocultar, renombrar y cambiar la ficha
+    private fun editTools(anime: SAnime): WebAnimeEditor.Tools {
+        val group = (parseAnimeUrl(anime.url) as? AnimeUrlRef.Group)?.id
+        val part = group?.takeIf { groups.store.isPart(it) }
+        val extract = extractAction(anime)
+        val split: ((List<WebAnimeEditor.Part>) -> String)? = if (part == null && (group != null || extract != null)) {
+            { parts -> splitByKeys(anime, parts) }
+        } else {
+            null
+        }
+        val join: (() -> String)? = part?.let { { joinParts(it) } }
+        return WebAnimeEditor.Tools(extract, split, join)
+    }
+
+    // Igual que "ID::rangos", pero cada parte guarda los archivos elegidos
+    private fun splitByKeys(anime: SAnime, parts: List<WebAnimeEditor.Part>): String {
+        val hidden = hiddenEpisodes(anime)
+        val groupId = (parseAnimeUrl(anime.url) as? AnimeUrlRef.Group)?.id ?: runBlocking {
+            val catalog = getPopularAnime(1).animes
+            withContext(Dispatchers.IO) {
+                val found = catalog.firstOrNull { animeId(it.url) == animeId(anime.url) }
+                    ?: throw Exception("no encontré este anime en el catálogo")
+                groupForSplit(found, catalog)
+            }
+        }
+        val siblings = familyEntries(groupId)
+        val base = siblings.firstOrNull() ?: throw Exception("no encontré ese grupo")
+        val family = groups.store.family(groupId) ?: groupId
+        val links = groups.store.links(groupId)
+        parts.forEachIndexed { index, part ->
+            val entry = siblings.getOrNull(index) ?: base.copy(
+                name = "${base.name} ${index + 1}",
+                url = GroupRef.urlOf(groups.store.create(links)),
+                mal = MalRef.Auto.takeIf { malClient.isConfigured },
+            ).also { MediaFirePreferences.addEntry(preferences, it) }
+            val partId = GroupRef.idOf(entry.url) ?: return@forEachIndexed
+            groups.store.setKeys(partId, part.keys.toSet())
+            groups.store.setFamily(partId, family)
+            val name = part.name.takeIf { it.isNotEmpty() && it != entry.name }
+            val changes = WebAnimeEditor.Changes(hidden.intersect(part.keys.toSet()), name, part.malId)
+            val partAnime = SAnime.create().apply {
+                url = entry.url
+                title = name ?: entry.name
+            }
+            saveEdits(partAnime, changes)
+        }
+        siblings.drop(parts.size).forEach { MediaFirePreferences.removeEntryByLine(preferences, it.url, ::linkKey) }
+        restoreDissolvedGroups()
+        cachedAnimes = null
+        return "Dividido en ${parts.size}. Actualiza el catálogo para verlos"
+    }
+
+    // Deja una sola parte, sin filtro, con todos los episodios
+    private fun joinParts(id: String): String {
+        val siblings = familyEntries(id)
+        val keep = siblings.firstOrNull() ?: throw Exception("no encontré ese grupo")
+        GroupRef.idOf(keep.url)?.let { groups.store.setRange(it, null) }
+        siblings.drop(1).forEach { MediaFirePreferences.removeEntryByLine(preferences, it.url, ::linkKey) }
+        setHiddenFolders(hiddenFolders() - siblings.map { it.url }.toSet())
+        restoreDissolvedGroups()
+        refreshReleased()
+        cachedAnimes = null
+        return "División quitada en \"${keep.name}\". Actualiza el catálogo"
     }
 
     private fun editorLink(url: String, episodes: List<WebAnimeEditor.Episode> = emptyList()): WebAnimeEditor.Link? {
@@ -996,6 +1063,7 @@ abstract class MediaFireSrc :
             val type = when {
                 group == null -> if (extractor.parseLink(entry.url) is MediaFireLink.Folder) "Carpeta" else "Archivo"
                 groups.store.range(group) != null -> groups.store.range(group)!!.let { "Episodios ${it.first} a ${it.last}" }
+                groups.store.keys(group) != null -> "Parte de ${groups.store.keys(group)?.size} episodios"
                 else -> "Grupo de ${groups.store.links(group).size} enlaces"
             }
             val known = catalog["${linkKey(entry.url)}::${entry.name}"].orEmpty()
@@ -1257,7 +1325,7 @@ abstract class MediaFireSrc :
         if (ref !is AnimeUrlRef.Group) return listOfNotNull(editorLink(siteUrl(anime), rows(episodes)))
         // El listado de arriba ya anotó de qué enlace sale cada archivo
         val bySource = episodes.groupBy { groups.sourceOf(fileKey(it)) }
-        val isPart = groups.store.range(ref.id) != null
+        val isPart = groups.store.isPart(ref.id)
         return groups.store.links(ref.id).mapNotNull { url ->
             val own = bySource[url].orEmpty()
             if (isPart && own.isEmpty()) null else editorLink(url, rows(own))
@@ -1400,14 +1468,20 @@ abstract class MediaFireSrc :
         val sorted = FilenameUtils.sortBySeasonAndEpisodeDescending(files, { it.file.filename }, showFilename)
         val range = groups.store.range(id)
         // OVAs, especiales y archivos sin número quedan en la primera parte.
-        val visible = if (range == null) {
+        val chosen = groups.store.keys(id)
+        val visible = if (chosen != null) {
+            sorted.filter { it.item.file.quickkey in chosen }
+        } else if (range == null) {
             sorted
         } else {
             sorted.filter {
                 if (isNumbered(it.item.file.filename)) it.display.episodeNumber.toInt() in range else range.first <= 1 && range.last >= 1
             }
         }
+        // Una parte armada a mano también empieza a numerar en 1
+        val first = visible.filter { isNumbered(it.item.file.filename) }.minOfOrNull { it.display.episodeNumber.toInt() }
         val offset = when {
+            chosen != null -> (first ?: 1) - 1
             range == null -> 0
             range.last == 0 -> -1
             else -> (range.first - 1).coerceAtLeast(0)

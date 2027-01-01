@@ -82,11 +82,21 @@ class WebAnimeEditor(
         val episodes: List<Episode> = emptyList(),
     )
 
+    /** Una parte al dividir. */
+    class Part(val name: String, val keys: List<String>, val malId: Int?)
+
+    /** Acciones que no todos los animes permiten; null las oculta. */
+    class Tools(
+        val extract: ((List<String>) -> String)? = null,
+        val split: ((List<Part>) -> String)? = null,
+        val join: (() -> String)? = null,
+    )
+
     private class Page(
         val title: String,
         val links: () -> List<Link>,
         val save: ((Changes) -> String)? = null,
-        val extract: ((List<String>) -> String)? = null,
+        val tools: Tools = Tools(),
     )
 
     private val linkPages = ConcurrentHashMap<String, Page>()
@@ -117,16 +127,16 @@ class WebAnimeEditor(
 
     /**
      * Edición de un anime. [links] se consulta al abrir la página, fuera del hilo principal,
-     * [save] recibe los cambios al pulsar Aplicar y [extract], si el anime lo permite, los episodios a separar.
+     * [save] recibe los cambios al pulsar Aplicar y [tools] lo que además permite este anime.
      */
     fun animeUrl(
         id: String,
         title: String,
         links: () -> List<Link>,
         save: (Changes) -> String,
-        extract: ((List<String>) -> String)? = null,
+        tools: Tools = Tools(),
     ): String {
-        editPages[id] = Page(title, links, save, extract)
+        editPages[id] = Page(title, links, save, tools)
         return homeUrl + "anime/" + Uri.encode(id)
     }
 
@@ -149,12 +159,31 @@ class WebAnimeEditor(
             // Tras guardar, la lista vuelve a comprobar sus datos
             checked.clear()
             val separate = field("separar")
-            if (separate == null) {
-                save(Changes(hidden, field("nombre")?.trim(), field("mal")?.toIntOrNull()))
-            } else {
-                val extract = checkNotNull(page?.extract) { "este anime no permite separar episodios" }
+            val count = field("partes")?.toIntOrNull()
+            val join = field("quitar") != null
+            val tools = page?.tools ?: Tools()
+            if (separate != null || count != null || join) {
                 cache.edit().apply { cache.all.keys.filter { it.startsWith("eps:") }.forEach { remove(it) } }.apply()
-                extract(separate.split(',').filter { it.isNotEmpty() })
+            }
+            fun list(value: String?) = value.orEmpty().split(',').filter { it.isNotEmpty() }
+            when {
+                separate != null -> {
+                    val extract = checkNotNull(tools.extract) { "este anime no permite separar episodios" }
+                    extract(list(separate))
+                }
+                count != null -> {
+                    val split = checkNotNull(tools.split) { "este anime no se puede dividir" }
+                    val parts = (0 until count).map {
+                        Part(field("nombre$it").orEmpty().trim(), list(field("claves$it")), field("mal$it")?.toIntOrNull())
+                    }
+                    check(parts.size > 1 && parts.all { it.keys.isNotEmpty() }) { "cada parte necesita episodios" }
+                    split(parts)
+                }
+                join -> {
+                    val undo = checkNotNull(tools.join) { "este anime no está dividido" }
+                    undo()
+                }
+                else -> save(Changes(hidden, field("nombre")?.trim(), field("mal")?.toIntOrNull()))
             }
         }.getOrElse {
             status = Status.INTERNAL_ERROR
@@ -196,7 +225,7 @@ class WebAnimeEditor(
                 path.startsWith("links/") -> render(linkPages[path.removePrefix("links/")], ::linkList)
                 path.startsWith("anime/") -> {
                     val page = editPages[path.removePrefix("anime/")]
-                    render(page) { title, links -> editForm(title, links, page?.extract != null) }
+                    render(page) { title, links -> editForm(title, links, page?.tools ?: Tools()) }
                 }
                 path == "saved" -> "Enlaces guardados" to savedPage()
                 path == "add" -> "Añadir" to addPage()
@@ -570,20 +599,23 @@ class WebAnimeEditor(
             <script>
             // Lo escrito a mano manda sobre la ficha marcada
             function malElegido() {
-              var manual = document.getElementById('manual').value.trim();
+              return fichaElegida(document.getElementById('manual'), 'mal');
+            }
+            function fichaElegida(campo, grupo) {
+              var manual = campo.value.trim();
               if (manual) {
                 var id = manual.match(/anime\/(\d+)/) || manual.match(/^(\d+)${'$'}/);
                 return id ? id[1] : null;
               }
-              var marcada = document.querySelector('input[name=mal]:checked');
+              var marcada = document.querySelector('input[name=' + grupo + ']:checked');
               return marcada ? marcada.value : '';
             }
-            function agregarFicha(caja, valor, texto, portada) {
+            function agregarFicha(caja, valor, texto, portada, grupo) {
               var fila = document.createElement('label');
               fila.className = 'ficha';
               var radio = document.createElement('input');
               radio.type = 'radio';
-              radio.name = 'mal';
+              radio.name = grupo;
               radio.value = valor;
               fila.appendChild(radio);
               if (portada) {
@@ -596,14 +628,16 @@ class WebAnimeEditor(
             }
             // AniList no pide clave y entrega el ID de MyAnimeList (idMal)
             function buscar() {
-              var caja = document.getElementById('resultados');
+              buscarFicha(document.getElementById('nombre').value, document.getElementById('resultados'), 'mal');
+            }
+            function buscarFicha(nombre, caja, grupo) {
               caja.textContent = 'Buscando...';
               var consulta = 'query (${'$'}q: String) { Page(perPage: 8) { media(search: ${'$'}q, type: ANIME) ' +
                 '{ idMal title { romaji } format episodes seasonYear coverImage { medium } } } }';
               fetch('https://graphql.anilist.co', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-                body: JSON.stringify({ query: consulta, variables: { q: document.getElementById('nombre').value.trim() } })
+                body: JSON.stringify({ query: consulta, variables: { q: nombre.trim() } })
               }).then(function (r) {
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 return r.json();
@@ -612,9 +646,9 @@ class WebAnimeEditor(
                 caja.textContent = lista.length ? '' : 'Sin coincidencias';
                 lista.forEach(function (m) {
                   var datos = [m.seasonYear, m.format, m.episodes ? m.episodes + ' eps' : null].filter(Boolean).join(' · ');
-                  agregarFicha(caja, m.idMal, m.title.romaji + ' (' + datos + ')', m.coverImage.medium);
+                  agregarFicha(caja, m.idMal, m.title.romaji + ' (' + datos + ')', m.coverImage.medium, grupo);
                 });
-                if (lista.length) agregarFicha(caja, '', 'Sin cambios', null);
+                if (lista.length) agregarFicha(caja, '', 'Sin cambios', null, grupo);
               }).catch(function (e) {
                 caja.textContent = 'No se pudo buscar: ' + e.message;
               });
@@ -622,8 +656,14 @@ class WebAnimeEditor(
             </script>
     """
 
-    private fun editForm(title: String, links: List<Link>, canExtract: Boolean): String {
-        val separate = if (canExtract && links.sumOf { it.episodes.size } > 1) separateSection() else ""
+    private fun editForm(title: String, links: List<Link>, tools: Tools): String {
+        val several = links.sumOf { it.episodes.size } > 1
+        val separate = if (tools.extract != null && several) separateSection() else ""
+        val split = when {
+            tools.join != null -> joinSection()
+            tools.split != null && several -> splitSection()
+            else -> ""
+        }
         val rows = links.joinToString("", transform = ::linkRow)
         return """
             <h3>Editar anime</h3>
@@ -635,6 +675,7 @@ class WebAnimeEditor(
               <input id="manual" class="texto" placeholder="O pega el ID o enlace de MyAnimeList">
             </details>
             $separate
+            $split
             $rows
             <button onclick="aplicar()">Aplicar</button>
             <button onclick="copiar()">Copiar enlaces</button>
@@ -694,12 +735,12 @@ class WebAnimeEditor(
         <button id="modoSeparar">Separar episodios</button>
         <div id="panelSeparar" hidden>
           <p>Útil cuando una carpeta reúne varias películas u OVA y quieres que cada una sea un anime aparte.
-          Marca solo los que quieras separar.</p>
+          Marca solo los que quieras separar. Para cambiar su nombre o ficha, entra después a ese anime y abre su WebView.</p>
           <button id="confirmarSeparar">Separar marcados</button>
           <button id="cancelarSeparar">Cancelar</button>
           <div id="confirmaSeparar"></div>
         </div>
-        <p id="avisoSeparar"></p>
+        <p id="avisoSeparar" style="white-space:pre-line"></p>
         <script>
         (function () {
           var previas = [];
@@ -713,7 +754,7 @@ class WebAnimeEditor(
           }
           // Las casillas de enlace y los botones de guardar no aplican en este modo
           function resto(oculto) {
-            document.querySelectorAll('.enlace, button[onclick="aplicar()"], button[onclick="copiar()"], #salida')
+            document.querySelectorAll('.enlace, button[onclick="aplicar()"], button[onclick="copiar()"], #salida, #modoDividir')
               .forEach(function (n) { n.style.display = oculto ? 'none' : ''; });
           }
           function salir() {
@@ -766,6 +807,217 @@ class WebAnimeEditor(
                 });
             };
             caja.appendChild(lista);
+            caja.appendChild(seguir);
+          };
+        })();
+        </script>
+    """
+
+    private fun joinSection(): String = """
+        <button id="quitar">Quitar división</button>
+        <p id="avisoQuitar">Este anime es una parte de una división. Al quitarla vuelve a ser uno solo.</p>
+        <script>
+        (function () {
+          var boton = document.getElementById('quitar');
+          var aviso = document.getElementById('avisoQuitar');
+          var seguro = false;
+          boton.onclick = function () {
+            if (!seguro) {
+              seguro = true;
+              boton.textContent = 'Toca otra vez para confirmar';
+              return;
+            }
+            boton.disabled = true;
+            fetch(location.href, { method: 'POST', body: new URLSearchParams({ quitar: '1' }) })
+              .then(function (r) { return r.text(); })
+              .then(function (t) { aviso.textContent = t; })
+              .catch(function () { aviso.textContent = 'Sin respuesta: vuelve a abrir la página'; });
+          };
+        })();
+        </script>
+    """
+
+    // Cada parte tiene su color y su número; las casillas toman el de la parte elegida
+    private fun splitSection(): String = """
+        <button id="modoDividir">Dividir</button>
+        <div id="panelDividir" hidden>
+          <p>Útil cuando una temporada está junta, pero se emitió en dos o más partes (cour) y quieres tenerlas
+          por separado. Elige cuántas partes, toca una y marca sus episodios.</p>
+          <p>Partes: <select id="cuantas" class="texto"><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></p>
+          <label><input type="checkbox" id="seguidos"> Marcar seguidos: toca el primero y el último</label>
+          <div id="partes"></div>
+          <button id="confirmarDividir">Dividir así</button>
+          <button id="cancelarDividir">Cancelar</button>
+          <div id="confirmaDividir"></div>
+        </div>
+        <p id="avisoDividir"></p>
+        <script>
+        (function () {
+          var colores = ['#4da3ff', '#ff9f43', '#2ecc71', '#e056fd', '#ff5e57', '#f9ca24'];
+          var actual = 0;
+          var ancla = -1;
+          var activo = false;
+          var previas = [];
+          var ocultos = [];
+          var boton = document.getElementById('modoDividir');
+          var panel = document.getElementById('panelDividir');
+          var cuantas = document.getElementById('cuantas');
+          var partes = document.getElementById('partes');
+          var caja = document.getElementById('confirmaDividir');
+          function episodios() {
+            return Array.from(document.querySelectorAll('.ep'));
+          }
+          function nodo(etiqueta, texto, clase) {
+            var n = document.createElement(etiqueta);
+            n.textContent = texto;
+            if (clase) n.className = clase;
+            return n;
+          }
+          function pintar(casilla, parte) {
+            if (parte === null) delete casilla.dataset.parte;
+            else casilla.dataset.parte = parte;
+            casilla.checked = parte !== null;
+            casilla.style.accentColor = parte === null ? '' : colores[parte];
+            casilla.parentNode.style.borderLeft = parte === null ? '' : '6px solid ' + colores[parte];
+            var marca = casilla.parentNode.querySelector('.marca');
+            if (!marca) marca = casilla.parentNode.appendChild(nodo('small', '', 'marca'));
+            marca.textContent = parte === null ? '' : ' · Parte ' + (parte + 1);
+          }
+          function contar() {
+            partes.querySelectorAll('.parteBoton').forEach(function (b, i) {
+              var total = episodios().filter(function (c) { return c.dataset.parte === String(i); }).length;
+              b.textContent = (i === actual ? '▶ ' : '') + 'Parte ' + (i + 1) + ' (' + total + ')';
+            });
+          }
+          function armar() {
+            actual = 0;
+            ancla = -1;
+            partes.textContent = '';
+            caja.textContent = '';
+            episodios().forEach(function (c) { pintar(c, null); });
+            var titulo = document.getElementById('nombre').defaultValue;
+            for (var i = 0; i < Number(cuantas.value); i++) {
+              partes.appendChild(seccion(i, titulo));
+            }
+            contar();
+          }
+          function seccion(i, titulo) {
+            var bloque = document.createElement('div');
+            bloque.style.margin = '16px 0';
+            var elegir = nodo('button', '', 'parteBoton');
+            elegir.style.background = colores[i];
+            elegir.style.color = '#111';
+            elegir.onclick = function () {
+              actual = i;
+              ancla = -1;
+              contar();
+            };
+            var nombre = nodo('input', '', 'texto nombreParte');
+            nombre.value = i ? titulo + ' ' + (i + 1) : titulo;
+            var menu = nodo('details', '', 'mal');
+            menu.appendChild(nodo('summary', '🔍 MyAnimeList'));
+            var buscarBoton = nodo('button', 'Buscar con el nombre de esta parte');
+            var resultados = document.createElement('div');
+            buscarBoton.onclick = function () { buscarFicha(nombre.value, resultados, 'mal' + i); };
+            var manual = nodo('input', '', 'texto manualParte');
+            manual.placeholder = 'O pega el ID o enlace de MyAnimeList';
+            menu.appendChild(buscarBoton);
+            menu.appendChild(resultados);
+            menu.appendChild(manual);
+            bloque.appendChild(elegir);
+            bloque.appendChild(nombre);
+            bloque.appendChild(menu);
+            return bloque;
+          }
+          document.addEventListener('click', function (e) {
+            if (!activo || !e.target.classList.contains('ep')) return;
+            var todos = episodios();
+            var indice = todos.indexOf(e.target);
+            var seguidos = document.getElementById('seguidos').checked;
+            if (seguidos && ancla >= 0) {
+              todos.slice(Math.min(ancla, indice), Math.max(ancla, indice) + 1)
+                .forEach(function (c) { pintar(c, actual); });
+              ancla = -1;
+            } else {
+              var quitar = !seguidos && e.target.dataset.parte === String(actual);
+              pintar(e.target, quitar ? null : actual);
+              ancla = seguidos ? indice : -1;
+            }
+            // El navegador ya cambió la casilla: se deja como corresponde a su parte
+            var elegida = e.target;
+            setTimeout(function () { elegida.checked = elegida.dataset.parte !== undefined; contar(); }, 0);
+          });
+          function resto(oculto) {
+            document.querySelectorAll('.enlace, button[onclick="aplicar()"], button[onclick="copiar()"], #salida, #modoSeparar')
+              .forEach(function (n) { n.style.display = oculto ? 'none' : ''; });
+          }
+          function salir() {
+            activo = false;
+            episodios().forEach(function (c, i) {
+              pintar(c, null);
+              c.checked = previas[i];
+            });
+            ocultos.forEach(function (n) { n.hidden = true; });
+            resto(false);
+            panel.hidden = true;
+            boton.hidden = false;
+          }
+          boton.onclick = function () {
+            previas = episodios().map(function (c) { return c.checked; });
+            ocultos = Array.from(document.querySelectorAll('.fila label[hidden]'));
+            ocultos.forEach(function (n) { n.hidden = false; });
+            document.querySelectorAll('.fila details').forEach(function (d) { d.open = true; });
+            activo = true;
+            resto(true);
+            panel.hidden = false;
+            boton.hidden = true;
+            armar();
+          };
+          cuantas.onchange = armar;
+          document.getElementById('cancelarDividir').onclick = salir;
+          document.getElementById('confirmarDividir').onclick = function () {
+            caja.textContent = '';
+            var datos = new URLSearchParams({ partes: cuantas.value });
+            var resumen = [];
+            var faltan = episodios().filter(function (c) { return c.dataset.parte === undefined; });
+            if (faltan.length) {
+              caja.textContent = 'Faltan ' + faltan.length + ' episodios por asignar';
+              return;
+            }
+            var nombres = partes.querySelectorAll('.nombreParte');
+            var manuales = partes.querySelectorAll('.manualParte');
+            for (var i = 0; i < nombres.length; i++) {
+              var claves = episodios().filter(function (c) { return c.dataset.parte === String(i); })
+                .map(function (c) { return c.value; });
+              var mal = fichaElegida(manuales[i], 'mal' + i);
+              if (!claves.length || mal === null) {
+                caja.textContent = !claves.length ? 'La parte ' + (i + 1) + ' no tiene episodios' : 'Revisa la ficha de la parte ' + (i + 1);
+                return;
+              }
+              datos.append('nombre' + i, nombres[i].value);
+              datos.append('claves' + i, claves.join(','));
+              datos.append('mal' + i, mal);
+              resumen.push(nombres[i].value + ': ' + claves.length + ' episodios');
+            }
+            resumen.forEach(function (linea) { caja.appendChild(nodo('p', linea)); });
+            var seguir = nodo('button', 'Continuar');
+            seguir.onclick = function () {
+              seguir.disabled = true;
+              fetch(location.href, { method: 'POST', body: datos })
+                .then(function (r) {
+                  return r.text().then(function (t) {
+                    if (!r.ok) throw new Error(t);
+                    salir();
+                    boton.hidden = true;
+                    resto(true);
+                    document.getElementById('avisoDividir').textContent = t;
+                  });
+                })
+                .catch(function (e) {
+                  seguir.disabled = false;
+                  caja.appendChild(nodo('p', e.message));
+                });
+            };
             caja.appendChild(seguir);
           };
         })();
