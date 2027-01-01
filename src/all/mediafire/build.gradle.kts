@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "MediaFire"
-    versionCode = 40
+    versionCode = 41
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
