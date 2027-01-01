@@ -40,6 +40,7 @@ import aniyomi.lib.malclient.toSuffix
 import aniyomi.lib.mediafireextractor.MediaFireExtractor
 import aniyomi.lib.mediafireextractor.MediaFireFolderEntry
 import aniyomi.lib.mediafireextractor.MediaFireLink
+import aniyomi.lib.webviewanimeeditor.PreferencesBackup
 import aniyomi.lib.webviewanimeeditor.WebAnimeEditor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
@@ -76,7 +77,7 @@ abstract class MediaFireSrc :
         get() = preferences.getBoolean(WEB_EDITOR_KEY, false)
 
     private val editorPage by lazy {
-        WebAnimeEditor(Injekt.get<Application>(), "MediaFire", MediaFireSrc::class.java.name.substringBeforeLast('.'), ::savedList, ::trashSaved, ::hiddenList, ::restoreHidden, ::purgeSaved, ::addSaved)
+        WebAnimeEditor(Injekt.get<Application>(), "MediaFire", MediaFireSrc::class.java.name.substringBeforeLast('.'), ::savedList, ::trashSaved, ::hiddenList, ::restoreHidden, ::purgeSaved, ::addSaved, backup())
     }
 
     // Anikku abre baseUrl con el botón WebView del catálogo
@@ -158,6 +159,7 @@ abstract class MediaFireSrc :
 
     /** Estado manual y referencia de MAL de un anime: lo escrito por su ID manda sobre la línea del enlace. */
     private fun infoFor(entry: MediaFirePreferences.Entry, url: String): Pair<MalRef?, Int> {
+        pageStatus(animeId(url))?.let { return null to it }
         val override = MediaFirePreferences.getInfoOverride(preferences, animeId(url))
         // Un ::mal=ID en la línea solo vale si el enlace es un único anime; ::mal (automático) vale para todos.
         val lineMal = entry.mal?.takeIf { it == MalRef.Auto || isWholeLink(entry, url) }
@@ -214,11 +216,11 @@ abstract class MediaFireSrc :
         val (ref, manualStatus) = infoFor(entry, item.url)
         val mal = ref?.let { malClient.peek(it, nestedSearchName(customName(id) ?: item.title, entry.name)) }
         url = item.url
-        title = customName(id) ?: mal?.title ?: item.title
+        title = mal?.title ?: customName(id) ?: item.title
         preferences.edit().putString("mediafire_shown_${animeId(item.url)}", title).apply()
         thumbnail_url = mal?.picture ?: ownCover(item.url)
         artist = fansubFor(entry, item.url)
-        status = resolveStatus(mal, manualStatus)
+        status = pageStatus(id) ?: resolveStatus(mal, manualStatus)
         description = plainDescription(entry, item.url)
     }
 
@@ -950,7 +952,8 @@ abstract class MediaFireSrc :
             null
         }
         val join: (() -> String)? = part?.let { { joinParts(it) } }
-        return WebAnimeEditor.Tools(extract, split, join)
+        val status = preferences.getString("webview_anime_status_${animeId(anime.url)}", null).orEmpty()
+        return WebAnimeEditor.Tools(extract, split, join, status)
     }
 
     // Igual que "ID::rangos", pero cada parte guarda los archivos elegidos
@@ -1035,10 +1038,44 @@ abstract class MediaFireSrc :
     // Nombre puesto a mano en la página; manda sobre el original y sobre el de MyAnimeList
     private fun customName(id: String): String? = preferences.getString("webview_anime_name_$id", null)
 
+    // Estado fijado en la página; manda sobre el de MyAnimeList
+    private fun pageStatus(id: String): Int? = preferences.getString("webview_anime_status_$id", null)
+        ?.let(MediaFirePreferences::statusFromCode)
+
+    // Si el enlace es un solo anime, su línea de Ajustes muestra lo elegido en la página
+    private fun syncLine(anime: SAnime, malId: Int?) {
+        val entry = entryFor(anime.url) ?: return
+        val animes = MediaFirePreferences.readCatalogCache(preferences)["${linkKey(entry.url)}::${entry.name}"].orEmpty()
+        if (!isWholeLink(entry, anime.url) || animes.size > 1) return
+        val id = animeId(anime.url)
+        val backupKey = "webview_anime_line_$id"
+        val original = preferences.getString(backupKey, null)
+        val status = pageStatus(id)
+        val updated = if (status != null) {
+            // Se recuerda la línea anterior para devolverla al marcar la casilla
+            if (original == null) preferences.edit().putString(backupKey, MediaFirePreferences.formatLine(entry)).apply()
+            entry.copy(mal = null, status = status)
+        } else {
+            val before = original?.let(MediaFirePreferences::parseLine)
+            preferences.edit().remove(backupKey).apply()
+            val restored = if (before == null) entry else entry.copy(mal = before.mal, status = before.status)
+            if (malId == null) restored else restored.copy(mal = MalRef.Id(malId))
+        }
+        if (updated == entry) return
+        val lines = preferences.getString(MediaFirePreferences.PREF_KEY, "").orEmpty().lines()
+        val text = lines.joinToString("\n") {
+            if (MediaFirePreferences.parseLine(it)?.url == entry.url) MediaFirePreferences.formatLine(updated) else it
+        }
+        preferences.edit().putString(MediaFirePreferences.PREF_KEY, text).apply()
+    }
+
     private fun saveEdits(anime: SAnime, changes: WebAnimeEditor.Changes): String {
         val id = animeId(anime.url)
         preferences.edit().apply {
             putStringSet("webview_anime_skip_$id", changes.hidden)
+            changes.status?.let {
+                if (it.isEmpty()) remove("webview_anime_status_$id") else putString("webview_anime_status_$id", it)
+            }
             changes.name?.let { if (it.isEmpty()) remove("webview_anime_name_$id") else putString("webview_anime_name_$id", it) }
         }.apply()
         changes.malId?.let { malId ->
@@ -1047,6 +1084,7 @@ abstract class MediaFireSrc :
             MediaFirePreferences.saveInfoEdits(preferences, listOf(edit))
             runCatching { malClient.resolve(MalRef.Id(malId), anime.title) }
         }
+        syncLine(anime, changes.malId)
         cachedAnimes = null
         val warning = if (changes.malId != null && !malClient.isConfigured) " (la ficha necesita el Client ID de MyAnimeList)" else ""
         return "Guardado$warning. Vuelve al anime y desliza para actualizar"
@@ -1118,6 +1156,19 @@ abstract class MediaFireSrc :
     private fun activeEntries(): List<MediaFirePreferences.Entry> {
         val entries = MediaFirePreferences.getEntries(preferences)
         return entries.filterNot { it.url in hiddenFolders() } + returnedEntries(entries)
+    }
+
+    // La copia no lleva la caché, los campos de acción ni el Client ID de MyAnimeList
+    private fun backup() = PreferencesBackup(
+        preferences,
+        "MediaFire",
+        { key ->
+            key.startsWith("mediafire_cache") || "client_id" in key ||
+                key in setOf("mediafire_info_input", "mediafire_remove_entry", "mediafire_restore_hidden")
+        },
+    ) {
+        MediaFirePreferences.clearCatalogCache(preferences)
+        cachedAnimes = null
     }
 
     // Usa los mismos filtros que "Filtrar", para agregar y agrupar igual que desde la app
@@ -1317,7 +1368,7 @@ abstract class MediaFireSrc :
             title = item.title
         }
         val id = animeId(item.url)
-        val name = customName(id) ?: preferences.getString("mediafire_shown_$id", null) ?: item.title
+        val name = preferences.getString("mediafire_shown_$id", null) ?: customName(id) ?: item.title
         val one = listOf(item)
         return WebAnimeEditor.Saved(
             "${entry.url}#${item.url}",
@@ -1345,13 +1396,13 @@ abstract class MediaFireSrc :
 
     private fun savedIds(animes: List<MediaFirePreferences.CachedAnime>): List<String> {
         val single = animes.singleOrNull() ?: return animes.map { "${it.title} · ID=${animeId(it.url)}" }
-        val name = customName(animeId(single.url))?.let { "Nombre en la app: $it" }
+        val name = customName(animeId(single.url))?.let { "Nombre puesto a mano: $it" }
         return listOfNotNull("ID=${animeId(single.url)}", name)
     }
 
     private fun savedState(entry: MediaFirePreferences.Entry, animes: List<MediaFirePreferences.CachedAnime>): String {
         val (mal, status) = animes.singleOrNull()?.let { infoFor(entry, it.url) } ?: (entry.mal to entry.status)
-        val code = when (status) {
+        val code = when (animes.singleOrNull()?.let { pageStatus(animeId(it.url)) } ?: status) {
             SAnime.ONGOING -> "::e"
             SAnime.COMPLETED -> "::c"
             else -> null
@@ -1432,10 +1483,11 @@ abstract class MediaFireSrc :
         anime.apply {
             // Se limpia lo que MAL haya puesto antes; si sigue habiendo MAL, se vuelve a aplicar.
             title = name
-            genre = null
-            author = null
+            val withoutMal = pageStatus(id) != null
+            genre = "".takeIf { withoutMal }
+            author = "".takeIf { withoutMal }
             artist = fansubFor(entry, animeUrl)
-            status = manualStatus
+            status = pageStatus(id) ?: manualStatus
             ownCover(animeUrl)?.let { thumbnail_url = it }
             description = plainDescription(entry, animeUrl)
 
@@ -1444,8 +1496,8 @@ abstract class MediaFireSrc :
                 description = malResolutionDescription(resolution, ref, name, id, true)
                 (resolution as? MalResolution.Matched)?.mal?.let { mal ->
                     applyMalMetadata(this, mal)
-                    title = customName(id) ?: mal.title
-                    status = resolveStatus(mal, manualStatus)
+                    title = mal.title
+                    status = pageStatus(id) ?: resolveStatus(mal, manualStatus)
                 }
             }
         }

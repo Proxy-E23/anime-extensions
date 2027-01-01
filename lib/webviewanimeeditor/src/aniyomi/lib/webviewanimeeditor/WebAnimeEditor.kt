@@ -32,6 +32,7 @@ class WebAnimeEditor(
     private val restore: (List<String>, String, String, Int?) -> Unit = { _, _, _, _ -> },
     private val purge: (List<String>, Boolean) -> Unit = { _, _ -> },
     private val add: (List<String>, String, Int?) -> String = { _, _, _ -> "" },
+    private val backup: PreferencesBackup? = null,
 ) {
     /** Un anime guardado. [key] identifica su caché; [details] y [links] se consultan al desplegarlo. */
     class Saved(
@@ -78,7 +79,7 @@ class WebAnimeEditor(
     class Episode(val name: String, val key: String, val visible: Boolean)
 
     /** Lo que envía Aplicar. [name] es null si no se tocó y vacío para volver al original. */
-    class Changes(val hidden: Set<String>, val name: String?, val malId: Int?)
+    class Changes(val hidden: Set<String>, val name: String?, val malId: Int?, val status: String? = null)
 
     /** Un enlace con su ID y los episodios que aporta. */
     class Link(
@@ -96,6 +97,7 @@ class WebAnimeEditor(
         val extract: ((List<String>) -> String)? = null,
         val split: ((List<Part>) -> String)? = null,
         val join: (() -> String)? = null,
+        val status: String = "",
     )
 
     private class Page(
@@ -124,6 +126,7 @@ class WebAnimeEditor(
                     restore(keys, field("destino"), field("nombre").trim(), field("mal").toIntOrNull())
                 }
                 session.uri == "/$key/add" -> addLinks(session)
+                session.uri == "/$key/backup" -> restoreBackup(session)
                 else -> saveChanges(session)
             }
         }.apply { start() }
@@ -192,7 +195,7 @@ class WebAnimeEditor(
                     val undo = checkNotNull(tools.join) { "este anime no está dividido" }
                     undo()
                 }
-                else -> save(Changes(hidden, field("nombre")?.trim(), field("mal")?.toIntOrNull()))
+                else -> save(Changes(hidden, field("nombre")?.trim(), field("mal")?.toIntOrNull(), field("estado")))
             }
         }.getOrElse {
             status = Status.INTERNAL_ERROR
@@ -225,6 +228,57 @@ class WebAnimeEditor(
         fragment(Status.OK, message)
     }.getOrElse { fragment(Status.INTERNAL_ERROR, it.message.orEmpty()) }
 
+    private fun restoreBackup(session: IHTTPSession): Response = runCatching {
+        session.parseBody(HashMap())
+        checkNotNull(backup).restore(session.parameters["copia"]?.firstOrNull().orEmpty())
+        cache.edit().clear().apply()
+        checked.clear()
+        fragment(Status.OK, "Copia restaurada. Actualiza el catálogo")
+    }.getOrElse { fragment(Status.INTERNAL_ERROR, "No se pudo restaurar, no se cambió nada: ${it.message.orEmpty()}") }
+
+    private fun backupPage(): String = """
+        $back
+        <h3>Exportar</h3>
+        <p>Copia este texto y guárdalo en una nota o un archivo.</p>
+        <textarea id="salida" readonly>${escape(backup?.export().orEmpty())}</textarea>
+        <button id="copiar">Copiar</button>
+        <h3>Importar</h3>
+        <p>Pega una copia. Reemplaza todo lo guardado en esta extensión.</p>
+        <textarea id="entrada"></textarea>
+        <button id="restaurar">Restaurar copia</button>
+        <p id="estado"></p>
+        <script>
+        var estado = document.getElementById('estado');
+        var seguro = false;
+        document.getElementById('copiar').onclick = function () {
+          document.getElementById('salida').select();
+          estado.textContent = document.execCommand('copy') ? 'Copiado' : 'Copia el texto del cuadro';
+        };
+        var boton = document.getElementById('restaurar');
+        var entrada = document.getElementById('entrada');
+        entrada.oninput = function () {
+          seguro = false;
+          boton.textContent = 'Restaurar copia';
+        };
+        boton.onclick = function () {
+          if (!entrada.value.trim()) {
+            estado.textContent = 'Pega primero la copia';
+            return;
+          }
+          if (!seguro) {
+            seguro = true;
+            boton.textContent = 'Toca otra vez para reemplazar todo';
+            return;
+          }
+          fetch('backup', { method: 'POST', body: new URLSearchParams({ copia: entrada.value }) })
+            .then(function (r) { return r.text(); })
+            .then(function (t) { estado.textContent = t; })
+            .catch(function () { estado.textContent = 'Sin respuesta: vuelve a abrir la página'; });
+          entrada.oninput();
+        };
+        </script>
+    """
+
     private fun respond(uri: String): Response {
         if (!uri.startsWith("/$key/")) return newFixedLengthResponse(Status.NOT_FOUND, "text/plain", "No encontrado")
         val path = uri.removePrefix("/$key/")
@@ -239,7 +293,7 @@ class WebAnimeEditor(
                 path == "saved" -> "Enlaces guardados" to savedPage()
                 path == "add" -> "Añadir" to addPage()
                 path == "hidden" -> "Papelera" to hiddenPage()
-                path == "backup" -> "Exportar e importar" to soon("Exportar e importar")
+                path == "backup" -> "Exportar e importar" to backupPage()
                 else -> escape(service) to homeMenu()
             }
         }.getOrElse { "Error" to "<p>No se pudo cargar: ${escape(it.message.orEmpty())}</p>" }
@@ -254,8 +308,6 @@ class WebAnimeEditor(
     """
 
     private val back = """<p><a href="./">‹ Inicio</a></p>"""
-
-    private fun soon(title: String): String = "$back<h3>$title</h3><p>Disponible pronto.</p>"
 
     private fun savedPage(): String {
         savedItems = saved().sortedBy { it.title.lowercase() }
@@ -730,6 +782,18 @@ class WebAnimeEditor(
             </script>
     """
 
+    private fun statusSection(status: String): String {
+        val options = listOf("c" to "Completado", "e" to "En emisión", "u" to "Desconocido").joinToString("") { (code, label) ->
+            "<option value=\"$code\"${if (code == status) " selected" else ""}>$label</option>"
+        }
+        val auto = status.isEmpty()
+        return """
+            <label><input type="checkbox" id="usarEstado" ${checked(auto)}
+              onchange="document.getElementById('estadoManual').hidden = this.checked"> Usar la información de MyAnimeList</label>
+            <select id="estadoManual" class="texto"${if (auto) " hidden" else ""}>$options</select>
+        """
+    }
+
     private fun editForm(title: String, links: List<Link>, tools: Tools): String {
         val several = links.sumOf { it.episodes.size } > 1
         val separate = if (tools.extract != null && several) separateSection() else ""
@@ -742,11 +806,13 @@ class WebAnimeEditor(
         return """
             <h3>Editar anime</h3>
             <input id="nombre" class="texto" value="$title" placeholder="Vacío: vuelve al nombre original">
+            <small>Si tiene ficha de MyAnimeList, la app muestra el título de la ficha.</small>
             <details class="mal">
               <summary>MyAnimeList</summary>
               <button onclick="buscar()">Buscar con el nombre de arriba</button>
               <div id="resultados"></div>
               <input id="manual" class="texto" placeholder="O pega el ID o enlace de MyAnimeList">
+              ${statusSection(tools.status)}
             </details>
             $separate
             $split
@@ -776,6 +842,8 @@ class WebAnimeEditor(
                 return;
               }
               if (mal) datos.append('mal', mal);
+              var usar = document.getElementById('usarEstado');
+              datos.append('estado', usar.checked ? '' : document.getElementById('estadoManual').value);
               fetch(location.href, { method: 'POST', body: datos })
                 .then(function (r) { return r.text(); })
                 .then(avisar)
