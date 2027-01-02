@@ -356,7 +356,7 @@ abstract class MediaFireSrc :
         // Poda: solo quedan en disco los enlaces que siguen guardados.
         if (newDiskCache != diskCache) MediaFirePreferences.writeCatalogCache(preferences, newDiskCache)
         checkInBackground(pending)
-        val grouped = groupedKeys(entries.filterNot { it.url in hiddenFolders() })
+        val grouped = groupedKeys(entries.filterNot { it.url in trashedFolders() })
         val extracted = savedFileKeys()
         return results.filterNot {
             isHidden(it) || isGrouped(it, grouped) || (parseAnimeUrl(it.url) as? AnimeUrlRef.ExpandedFile)?.quickkey in extracted
@@ -957,7 +957,29 @@ abstract class MediaFireSrc :
         }
         val join: (() -> String)? = part?.let { { joinParts(it) } }
         val status = preferences.getString("webview_anime_status_${animeId(anime.url)}", null).orEmpty()
-        return WebAnimeEditor.Tools(extract, split, join, status, part?.let(::joinInfo).orEmpty())
+        return WebAnimeEditor.Tools(extract, split, join, status, part?.let(::joinInfo).orEmpty(), trashAction(anime), hideAction(anime))
+    }
+
+    // Envía este anime a la papelera, igual que desde "Enlaces guardados"
+    private fun trashAction(anime: SAnime): (() -> String)? {
+        // La carpeta que reaparece por una parte oculta no tiene línea propia: no se puede restaurar
+        val saved = MediaFirePreferences.getEntries(preferences).map { it.url }.toSet()
+        val entry = entryFor(anime.url)?.takeIf { it.url in saved } ?: return null
+        val key = if (isWholeLink(entry, anime.url)) entry.url else "${entry.url}#${anime.url}"
+        return {
+            trashSaved(listOf(key))
+            "Enviado a la papelera. Actualiza el catálogo"
+        }
+    }
+
+    // Solo un grupo o una parte distingue entre ocultar y enviar a la papelera
+    private fun hideAction(anime: SAnime): (() -> String)? {
+        val url = entryFor(anime.url)?.url?.takeIf { GroupRef.idOf(it) != null } ?: return null
+        if (MediaFirePreferences.getEntries(preferences).none { it.url == url }) return null
+        return {
+            concealGroup(url)
+            "Oculto. Actualiza el catálogo"
+        }
     }
 
     // Igual que "ID::rangos", pero cada parte guarda los archivos elegidos
@@ -1174,11 +1196,23 @@ abstract class MediaFireSrc :
 
     private fun hiddenFolders(): Set<String> = preferences.getStringSet("webview_anime_hidden_folders", null).orEmpty()
 
-    private fun setHiddenFolders(urls: Set<String>) = preferences.edit().putStringSet("webview_anime_hidden_folders", urls).apply()
+    private fun setHiddenFolders(urls: Set<String>) = preferences.edit()
+        .putStringSet("webview_anime_hidden_folders", urls)
+        .putStringSet("webview_anime_concealed", stringSet("webview_anime_concealed").filter { it in urls }.toSet())
+        .apply()
+
+    // Lo oculto no se muestra, pero tampoco hace reaparecer lo anterior
+    private fun trashedFolders(): Set<String> = hiddenFolders() - stringSet("webview_anime_concealed")
+
+    private fun concealGroup(url: String) {
+        setHiddenFolders(hiddenFolders() + url)
+        preferences.edit().putStringSet("webview_anime_concealed", stringSet("webview_anime_concealed") + url).apply()
+        cachedAnimes = null
+    }
 
     // Lo que había antes de agrupar reaparece mientras todo el grupo está en la papelera
     private fun returnedEntries(entries: List<MediaFirePreferences.Entry>): List<MediaFirePreferences.Entry> {
-        val trashed = hiddenFolders()
+        val trashed = trashedFolders()
         fun family(id: String) = groups.store.family(id) ?: id
         val released = stringSet("webview_anime_released")
         val active = entries.filterNot { it.url in trashed }.mapNotNull { GroupRef.idOf(it.url) }.map(::family).toSet()
@@ -1195,7 +1229,7 @@ abstract class MediaFireSrc :
 
     private fun activeEntries(): List<MediaFirePreferences.Entry> {
         val entries = MediaFirePreferences.getEntries(preferences)
-        return entries.filterNot { it.url in hiddenFolders() } + returnedEntries(entries)
+        return entries.filterNot { it.url in trashedFolders() } + returnedEntries(entries)
     }
 
     // La copia no lleva la caché, los campos de acción ni el Client ID de MyAnimeList
@@ -1232,7 +1266,7 @@ abstract class MediaFireSrc :
     // Si falta una parte de una división, lo que ya no usa ninguna otra vuelve a mostrarse
     private fun refreshReleased() {
         val loose = stringSet("webview_anime_loose")
-        val trashed = hiddenFolders()
+        val trashed = trashedFolders()
         val released = mutableSetOf<String>()
         val taken = mutableSetOf<String>()
         MediaFirePreferences.getEntries(preferences)
@@ -1363,7 +1397,7 @@ abstract class MediaFireSrc :
     private fun restoreItems(keys: List<String>) {
         setHiddenFolders(hiddenFolders() - keys.toSet())
         keys.filter { it.startsWith("id:") }.forEach { HiddenIds.unhide(preferences, it.removePrefix("id:")) }
-        val stillTrashed = hiddenFolders().mapNotNull { url -> GroupRef.idOf(url)?.let(groups.store::family) }.toSet()
+        val stillTrashed = trashedFolders().mapNotNull { url -> GroupRef.idOf(url)?.let(groups.store::family) }.toSet()
         val restored = keys.mapNotNull { url -> GroupRef.idOf(url)?.let(groups.store::family) }.toSet() - stillTrashed
         preferences.edit().putStringSet("webview_anime_loose", stringSet("webview_anime_loose") - restored).apply()
         refreshReleased()
@@ -1373,6 +1407,9 @@ abstract class MediaFireSrc :
     private fun hiddenList(): List<WebAnimeEditor.Hidden> {
         val entries = MediaFirePreferences.getEntries(preferences)
         val trashed = entries.filter { it.url in hiddenFolders() }.map { entry ->
+            if (entry.url in stringSet("webview_anime_concealed")) {
+                return@map WebAnimeEditor.Hidden(entry.url, entry.name, "Oculto", emptyList())
+            }
             val derived = derivedFrom(entry, entries).map { it.name }
             val group = GroupRef.idOf(entry.url) != null
             val warning = listOfNotNull(

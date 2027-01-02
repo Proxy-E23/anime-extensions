@@ -93,6 +93,8 @@ class WebAnimeEditor(
         val status: String = "",
         /** Qué va a pasar al quitar la división. */
         val joinInfo: String = "",
+        val trash: (() -> String)? = null,
+        val hide: (() -> String)? = null,
     )
 
     private class Page(
@@ -172,12 +174,16 @@ class WebAnimeEditor(
             val separate = field("separar")
             val count = field("partes")?.toIntOrNull()
             val join = field("quitar") != null
+            val trash = field("papelera") != null
+            val hide = field("ocultar") != null
             val tools = page?.tools ?: Tools()
-            if (separate != null || count != null || join) {
+            if (separate != null || count != null || join || trash || hide) {
                 forgetCounts()
             }
             fun list(value: String?) = value.orEmpty().split(',').filter { it.isNotEmpty() }
             when {
+                trash -> checkNotNull(tools.trash) { "este anime no se puede enviar a la papelera" }()
+                hide -> checkNotNull(tools.hide) { "este anime no se puede ocultar" }()
                 separate != null -> {
                     val extract = checkNotNull(tools.extract) { "este anime no permite separar episodios" }
                     extract(list(separate))

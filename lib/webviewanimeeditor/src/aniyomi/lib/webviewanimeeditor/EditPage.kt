@@ -20,6 +20,8 @@ internal fun editForm(title: String, links: List<WebAnimeEditor.Link>, tools: We
         else -> ""
     }
     val rows = links.joinToString("", transform = ::linkRow)
+    val trash = if (tools.trash != null) trashSection() else ""
+    val hide = if (tools.hide != null) hideSection() else ""
     return """
         <h3>Editar anime</h3>
         <input id="nombre" class="texto" value="$title" placeholder="Vacío: vuelve al nombre original">
@@ -35,6 +37,8 @@ internal fun editForm(title: String, links: List<WebAnimeEditor.Link>, tools: We
         <button id="copiar">Copiar enlaces</button>
         <p id="estado"></p>
         <textarea id="salida"></textarea>
+        $hide
+        $trash
     """
 }
 
@@ -54,6 +58,16 @@ private fun separateSection(): String = """
 private fun joinSection(info: String): String = """
     <button id="quitar">Quitar división</button>
     <p id="avisoQuitar">${escape(info)}</p>
+"""
+
+private fun trashSection(): String = """
+    <button id="papelera">Enviar a la papelera</button>
+    <p id="avisoPapelera">No se borra nada: puedes restaurarlo desde la papelera.</p>
+"""
+
+private fun hideSection(): String = """
+    <button id="ocultar">Ocultar</button>
+    <p id="avisoOcultar">No reaparece nada en su lugar: puedes restaurarlo desde la papelera.</p>
 """
 
 // Cada parte tiene su color y su número; las casillas toman el de la parte elegida
