@@ -68,6 +68,15 @@ object MediaFirePreferences {
         prefs.edit().putString(PREF_INFO_KEY, formatInfoEdits(store)).apply()
     }
 
+    /** La ficha guardada de un ID, como texto. */
+    fun exportInfo(prefs: SharedPreferences, id: String): String = formatInfoEdits(listOfNotNull(getInfoOverride(prefs, id)?.let { InfoEdit("ID=$id", it) }))
+
+    /** Deja la ficha de un ID como estaba al exportarla. */
+    fun importInfo(prefs: SharedPreferences, id: String, text: String) {
+        val store = removeInfoEdit(parseInfoEdits(prefs.getString(PREF_INFO_KEY, "").orEmpty()), "ID=$id")
+        prefs.edit().putString(PREF_INFO_KEY, formatInfoEdits(store + parseInfoEdits(text))).apply()
+    }
+
     // Cada línea: "Nombre::URL" o "Nombre::URL::e|c|d" (e = en emisión,
     // c = completado, d = desconocido; también se aceptan o = ongoing, u = unknown).
     fun statusFromCode(code: String): Int = when (code.lowercase()) {

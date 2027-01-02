@@ -76,6 +76,8 @@ abstract class MediaFireSrc :
     private val webEditor: Boolean
         get() = preferences.getBoolean(WEB_EDITOR_KEY, false)
 
+    private val splitSnapshot by lazy { SplitSnapshot(preferences) }
+
     private val editorPage by lazy {
         WebAnimeEditor(Injekt.get<Application>(), "MediaFire", MediaFireSrc::class.java.name.substringBeforeLast('.'), ::savedList, ::trashSaved, ::hiddenList, ::restoreHidden, ::purgeSaved, ::addSaved, backup())
     }
@@ -609,6 +611,7 @@ abstract class MediaFireSrc :
                 ?: throw Exception("No encontré el ID $targetId en el catálogo")
 
             val siblings = familyEntries(groupId)
+            if (ranges.isNotEmpty()) saveBeforeSplit(groupId, siblings)
             val shown = if (ranges.size <= 1) {
                 groups.store.setRange(groupId, ranges.firstOrNull())
                 siblings.filter { it.url == GroupRef.urlOf(groupId) }
@@ -662,6 +665,7 @@ abstract class MediaFireSrc :
         )
         absorb(id, listOfNotNull(saved))
         MediaFirePreferences.addEntry(preferences, entry)
+        splitSnapshot.markWrapper(id)
         return id
     }
 
@@ -953,7 +957,7 @@ abstract class MediaFireSrc :
         }
         val join: (() -> String)? = part?.let { { joinParts(it) } }
         val status = preferences.getString("webview_anime_status_${animeId(anime.url)}", null).orEmpty()
-        return WebAnimeEditor.Tools(extract, split, join, status)
+        return WebAnimeEditor.Tools(extract, split, join, status, part?.let(::joinInfo).orEmpty())
     }
 
     // Igual que "ID::rangos", pero cada parte guarda los archivos elegidos
@@ -974,6 +978,7 @@ abstract class MediaFireSrc :
         val base = siblings.firstOrNull() ?: throw Exception("no encontré ese grupo")
         val family = groups.store.family(groupId) ?: groupId
         val links = groups.store.links(groupId)
+        saveBeforeSplit(groupId, siblings)
         parts.forEachIndexed { index, part ->
             val entry = siblings.getOrNull(index) ?: base.copy(
                 name = "${base.name} ${index + 1}",
@@ -998,20 +1003,55 @@ abstract class MediaFireSrc :
         return "Dividido en ${parts.size}. Actualiza el catálogo para verlos"
     }
 
-    // Deja una sola parte, sin filtro, con todos los episodios
+    // Solo la primera división guarda cómo estaba el anime
+    private fun saveBeforeSplit(groupId: String, siblings: List<MediaFirePreferences.Entry>) {
+        if (groups.store.isPart(groupId)) return
+        val entry = siblings.firstOrNull { it.url == GroupRef.urlOf(groupId) } ?: return
+        splitSnapshot.save(groups.store.family(groupId) ?: groupId, animeId(entry.url), entry)
+    }
+
+    // El grupo se creó solo para dividir: al reunificar vuelve la línea original
+    private fun isSplitWrapper(family: String, id: String): Boolean {
+        val link = groups.store.links(id).singleOrNull() ?: return false
+        if (splitSnapshot.isWrapper(family)) return true
+        // Divisiones hechas antes de guardar la marca
+        val origin = groups.store.origins(id).lines.singleOrNull()?.let(MediaFirePreferences::parseLine) ?: return false
+        return linkKey(origin.url) == linkKey(link)
+    }
+
+    private fun joinInfo(id: String): String {
+        val current = GroupRef.urlOf(id)
+        val others = familyEntries(id).filter { it.url != current }.joinToString(", ") {
+            val name = customName(animeId(it.url)) ?: it.name
+            if (it.url in hiddenFolders()) "$name (en la papelera)" else name
+        }
+        val start = if (others.isEmpty()) "Se quitará el filtro" else "Se reunificará con: $others"
+        return "$start. Volverá a estar como antes de dividir."
+    }
+
+    // Reunifica las partes y devuelve el anime a como estaba antes de dividir
     private fun joinParts(id: String): String {
         val siblings = familyEntries(id)
         val keep = siblings.firstOrNull() ?: throw Exception("no encontré ese grupo")
-        GroupRef.idOf(keep.url)?.let {
-            preferences.edit().remove("webview_anime_unassigned_${groups.store.family(it)}").apply()
-            groups.store.setRange(it, null)
-        }
-        siblings.drop(1).forEach { MediaFirePreferences.removeEntryByLine(preferences, it.url, ::linkKey) }
+        val keepId = GroupRef.idOf(keep.url) ?: throw Exception("no encontré ese grupo")
+        val family = groups.store.family(keepId) ?: keepId
+        val wrapper = isSplitWrapper(family, keepId)
+        preferences.edit().remove("webview_anime_unassigned_$family").apply()
         setHiddenFolders(hiddenFolders() - siblings.map { it.url }.toSet())
+        val removed = if (wrapper) siblings else siblings.drop(1)
+        removed.forEach { MediaFirePreferences.removeEntryByLine(preferences, it.url, ::linkKey) }
+        if (!wrapper) {
+            groups.store.setRange(keepId, null)
+            // Sin copia previa al menos se quita el nombre de la parte
+            if (!splitSnapshot.restore(family, animeId(keep.url), keep)) {
+                preferences.edit().remove("webview_anime_name_${animeId(keep.url)}").apply()
+            }
+        }
+        splitSnapshot.clear(family)
         restoreDissolvedGroups()
         refreshReleased()
         cachedAnimes = null
-        return "División quitada en \"${keep.name}\". Actualiza el catálogo"
+        return "División quitada. Actualiza el catálogo"
     }
 
     private fun editorLink(url: String, episodes: List<WebAnimeEditor.Episode> = emptyList()): WebAnimeEditor.Link? {

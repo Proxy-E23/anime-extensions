@@ -15,7 +15,7 @@ internal fun editForm(title: String, links: List<WebAnimeEditor.Link>, tools: We
     val several = links.sumOf { it.episodes.size } > 1
     val separate = if (tools.extract != null && several) separateSection() else ""
     val split = when {
-        tools.join != null -> joinSection()
+        tools.join != null -> joinSection(tools.joinInfo)
         tools.split != null && several -> splitSection()
         else -> ""
     }
@@ -51,9 +51,9 @@ private fun separateSection(): String = """
     <p id="avisoSeparar" style="white-space:pre-line"></p>
 """
 
-private fun joinSection(): String = """
+private fun joinSection(info: String): String = """
     <button id="quitar">Quitar división</button>
-    <p id="avisoQuitar">Este anime es una parte de una división. Al quitarla vuelve a ser uno solo.</p>
+    <p id="avisoQuitar">${escape(info)}</p>
 """
 
 // Cada parte tiene su color y su número; las casillas toman el de la parte elegida

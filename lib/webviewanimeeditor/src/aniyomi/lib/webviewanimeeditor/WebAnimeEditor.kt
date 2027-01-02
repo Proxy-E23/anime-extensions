@@ -91,6 +91,8 @@ class WebAnimeEditor(
         val split: ((List<Part>) -> String)? = null,
         val join: (() -> String)? = null,
         val status: String = "",
+        /** Qué va a pasar al quitar la división. */
+        val joinInfo: String = "",
     )
 
     private class Page(
