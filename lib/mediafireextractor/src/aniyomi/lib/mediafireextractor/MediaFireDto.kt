@@ -9,6 +9,7 @@ internal data class MediaFireRoot(val response: MediaFireResponse)
 internal data class MediaFireResponse(
     val folder_content: MediaFireContent? = null,
     val folder_info: MediaFireFolderInfo? = null,
+    val file_info: MediaFireFile? = null,
     val result: String = "",
 )
 

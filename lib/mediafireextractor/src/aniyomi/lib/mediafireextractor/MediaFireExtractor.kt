@@ -36,6 +36,9 @@ class MediaFireExtractor(
 
     fun isFolderMissing(key: String): Boolean = api.isFolderMissing(key)
 
+    /** Fecha de subida de un archivo suelto; vacía si no se pudo consultar. */
+    fun fetchFileCreated(quickkey: String): String = api.fetchFileCreated(quickkey)
+
     fun listSubFolders(key: String): List<MediaFireSubFolder> = api.fetchAllFolders(key)
 
     fun listFiles(key: String): List<MediaFireFolderEntry> = api.fetchAllFiles(key)

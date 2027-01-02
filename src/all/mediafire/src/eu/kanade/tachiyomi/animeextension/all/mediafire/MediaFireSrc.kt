@@ -1597,6 +1597,17 @@ abstract class MediaFireSrc :
         listEpisodes(anime).filterNot { fileKey(it) in hidden }
     }
 
+    // Un archivo suelto no viene en ningún listado: su fecha se pide una vez y se guarda
+    private fun fileCreated(quickkey: String): String {
+        val key = "mediafire_cache_created_$quickkey"
+        preferences.getString(key, null)?.let { return it }
+        return extractor.fetchFileCreated(quickkey).also {
+            if (it.isNotEmpty()) preferences.edit().putString(key, it).apply()
+        }
+    }
+
+    private fun uploadDate(created: String): Long = runCatching { dateFormat.parse(created)?.time ?: 0L }.getOrDefault(0L)
+
     // Bloqueante (consulta MediaFire): se llama desde Dispatchers.IO.
     private fun listEpisodes(anime: SAnime): List<SEpisode> {
         val ref = parseAnimeUrl(anime.url)
@@ -1613,7 +1624,7 @@ abstract class MediaFireSrc :
                     this.url = "file::${ref.quickkey}::${ref.filename}"
                     name = unknownLabel(anime, listOf(display)) ?: display.name
                     episode_number = 1f
-                    date_upload = 0L
+                    date_upload = uploadDate(fileCreated(ref.quickkey))
                 },
             )
         }
@@ -1627,7 +1638,7 @@ abstract class MediaFireSrc :
                     this.url = "file::${link.quickkey}::$filename"
                     name = unknownLabel(anime, listOf(display)) ?: display.name
                     episode_number = 1f
-                    date_upload = 0L
+                    date_upload = uploadDate(fileCreated(link.quickkey))
                 },
             )
         }
@@ -1697,7 +1708,7 @@ abstract class MediaFireSrc :
                 name = label?.takeIf { seasoned.display.isUnknown } ?: renumber(seasoned.display.name, shift)
                 episode_number = number
                 scanlator = forced ?: seasoned.item.fansub
-                date_upload = runCatching { dateFormat.parse(file.created)?.time ?: 0L }.getOrElse { 0L }
+                date_upload = uploadDate(file.created.ifEmpty { fileCreated(file.quickkey) })
             }
         }
     }

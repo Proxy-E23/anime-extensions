@@ -37,6 +37,14 @@ internal class MediaFireApi(private val client: OkHttpClient, private val baseUr
         key
     }
 
+    fun fetchFileCreated(quickkey: String): String = try {
+        val url = "$baseUrl/api/1.5/file/get_info.php?quick_key=$quickkey&response_format=json"
+        val body = client.newCall(GET(url)).execute().body.string()
+        json.decodeFromString<MediaFireRoot>(body).response.file_info?.created.orEmpty()
+    } catch (e: Exception) {
+        ""
+    }
+
     fun isFolderMissing(key: String): Boolean = try {
         val body = client.newCall(GET(apiFolderInfoUrl(key))).execute().body.string()
         // La API devuelve result=Error con error=112 cuando la carpeta no existe.
