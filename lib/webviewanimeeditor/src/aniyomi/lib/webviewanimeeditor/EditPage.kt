@@ -30,16 +30,22 @@ internal fun editForm(title: String, links: List<WebAnimeEditor.Link>, tools: We
           <summary>MyAnimeList</summary>
           ${statusSection(tools.status)}
         </details>
-        $separate
-        $split
+        ${organizeSection(separate + split)}
+        <div id="barraPartes" class="barra" hidden></div>
         $rows
         <button id="aplicar">Aplicar</button>
         <button id="copiar">Copiar enlaces</button>
         <p id="estado"></p>
-        <textarea id="salida"></textarea>
+        <textarea id="salida" class="auxiliar" hidden></textarea>
         $hide
         $trash
     """
+}
+
+private fun organizeSection(content: String): String = if (content.isEmpty()) {
+    ""
+} else {
+    """<details class="mal"><summary>Organizar episodios</summary>$content</details>"""
 }
 
 // Separar usa las mismas casillas, desmarcadas mientras dura el modo
@@ -72,7 +78,7 @@ private fun hideSection(): String = """
 
 // Cada parte tiene su color y su número; las casillas toman el de la parte elegida
 private fun splitSection(): String = """
-    <button id="modoDividir">Dividir</button>
+    <button id="modoDividir">Dividir en partes</button>
     <div id="panelDividir" hidden>
       <p>Útil cuando una temporada está junta, pero se emitió en dos o más partes (cour) y quieres tenerlas
       por separado. Elige cuántas partes, toca una y marca sus episodios.</p>

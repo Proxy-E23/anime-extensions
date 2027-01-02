@@ -15,5 +15,5 @@ internal fun addPage(): String = """
     <button id="guardar">Guardar</button>
     <button id="copiar">Copiar</button>
     <p id="estado"></p>
-    <textarea id="salida" readonly></textarea>
+    <textarea id="salida" class="auxiliar" readonly hidden></textarea>
 """

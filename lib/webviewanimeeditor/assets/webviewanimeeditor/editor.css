@@ -11,3 +11,4 @@ button{display:block;width:100%;padding:14px;margin:8px 0}
 .mal{margin:20px 0}.mal summary{padding:8px 0}
 .ficha{display:flex;align-items:center;gap:10px}.ficha img{width:48px}
 input[type=radio]{width:20px;height:20px;margin:0}
+.barra{position:sticky;top:0;display:flex;flex-wrap:wrap;gap:8px;padding:8px 0;background:#111;border-bottom:1px solid #333}.barra[hidden]{display:none}.barra button{flex:1 1 30%;width:auto;margin:0}
