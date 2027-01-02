@@ -205,7 +205,7 @@ abstract class NyaaTorrent :
     // la portada y el título salen de MyAnimeList.
     private fun buildGroupAnime(groupRequest: GroupRequest, mal: MalAnime?, title: String, note: String? = null): SAnime {
         val options = groupRequest.options
-        val realQuery = options.query
+        val realQuery = withTerms(groupRequest.terms, options.query)
         val encodedQuery = URLEncoder.encode(realQuery, "UTF-8")
         // gmode solo viaja en la URL cuando no es "agrupar todo": así las URLs de los
         // sintéticos ya guardados (sin gmode) siguen idénticas y se comportan igual.
@@ -270,7 +270,8 @@ abstract class NyaaTorrent :
             }
         }
 
-        val encodedQuery = URLEncoder.encode(realQuery, "UTF-8")
+        // Se busca con las palabras guardadas, pero el título sale solo del nombre escrito.
+        val encodedQuery = URLEncoder.encode(withTerms(groupRequest.terms, realQuery), "UTF-8")
         val seriesTitle = groupTitle(realQuery, encodedQuery, defaultCategoryParam)
         return AnimesPage(listOf(buildGroupAnime(groupRequest, null, seriesTitle, note)), false)
     }
@@ -283,7 +284,7 @@ abstract class NyaaTorrent :
     // Dos torrents son "el mismo capítulo" si tienen el mismo número de episodio y el resto del
     // título es idéntico (sin el CRC). Si cambia cualquier otra cosa (resolución, audio, grupo) se
     // conservan ambos. Los torrents sin número de episodio claro (batches) nunca se descartan.
-    private data class GroupRequest(val options: SyntheticOptions, val mode: Int)
+    private data class GroupRequest(val options: SyntheticOptions, val mode: Int, val terms: String)
 
     private data class ReleaseInfo(val episode: Float, val version: Int, val key: String)
 
@@ -324,7 +325,7 @@ abstract class NyaaTorrent :
             shouldGroup -> panelMode to query
             else -> return null
         }
-        return GroupRequest(options.copy(query = groupQuery), mode)
+        return GroupRequest(options.copy(query = groupQuery), mode, selectedTerms(filters))
     }
 
     // Extrae (número de episodio, versión, clave del resto del título) de un título de torrent.
@@ -365,27 +366,16 @@ abstract class NyaaTorrent :
     }
 
     // =============================== Search ===============================
-    // Última búsqueda escrita en la barra (solo en memoria): permite saber si cambió la barra
-    // o si se editó el campo del panel.
-    private var lastBarQuery: String? = null
+    // La app crea el panel antes de buscar: se guarda su campo para rellenarlo con la barra.
+    private var latestQueryField: GroupQueryFilter? = null
 
-    // Texto efectivo de la búsqueda cuando el panel tiene el campo "Búsqueda para agrupar":
-    // - barra vacía → manda el campo; campo vacío → manda la barra;
-    // - barra distinta a la última → manda la barra (búsqueda nueva);
-    // - barra igual a la última → manda el campo (se editó desde el panel).
-    // Además el campo se rellena con el texto efectivo, para que al reabrir el panel muestre la búsqueda actual.
+    // Texto efectivo de la búsqueda: lo escrito a mano en el campo del panel manda sobre la barra.
     private fun resolveSearchQuery(query: String, filters: AnimeFilterList): String {
         val field = filters.firstInstanceOrNull<GroupQueryFilter>() ?: return query
         val bar = query.trim()
-        val panel = field.state.trim()
-        val effective = when {
-            bar.isEmpty() -> panel
-            panel.isEmpty() -> bar
-            bar != lastBarQuery -> bar
-            else -> panel
-        }
-        lastBarQuery = bar
-        field.state = effective
+        val effective = field.typedText.ifEmpty { bar }
+        field.fill(bar)
+        latestQueryField?.fill(bar)
         return when (filters.firstInstanceOrNull<SyntheticTypeFilter>()?.state) {
             SYNTH_DBATCH -> toDbatchQuery(effective)
             SYNTH_SINGLE -> toCustomTorrentQuery(effective)
@@ -687,7 +677,7 @@ abstract class NyaaTorrent :
             query.startsWith(PREFIX_GROUP) -> query.removePrefix(PREFIX_GROUP)
             else -> query
         }
-        val encodedQuery = URLEncoder.encode(cleanQuery, "UTF-8")
+        val encodedQuery = URLEncoder.encode(withTerms(selectedTerms(filters), cleanQuery), "UTF-8")
         var sortParam = "id"
         var sortDirection = "desc"
         var filterParam = "0"
@@ -1415,7 +1405,8 @@ abstract class NyaaTorrent :
     private val filtersMode: String
         get() = preferences.getString(PREF_FILTERS_MODE_KEY, FILTERS_MODE_ALL) ?: FILTERS_MODE_ALL
 
-    override fun getFilterList(): AnimeFilterList = buildFilterList(filtersMode, availableCategories)
+    override fun getFilterList(): AnimeFilterList = buildFilterList(filtersMode, availableCategories, savedSearches(preferences))
+        .also { latestQueryField = it.firstInstanceOrNull<GroupQueryFilter>() }
 
     companion object {
         const val PREFIX_SEARCH = "id:"

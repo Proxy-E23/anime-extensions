@@ -70,7 +70,19 @@ internal class SyntheticTypeFilter :
 
 // Texto del sintético (ver resolveSearchQuery): con "Agrupar" es la búsqueda; con "dbatch", el ID o enlace
 // del torrent con el rango opcional ("2170358::1-12--5").
-internal class GroupQueryFilter : AnimeFilter.Text("Búsqueda o ID::rango")
+internal class GroupQueryFilter : AnimeFilter.Text("Búsqueda o ID::rango") {
+    // Texto puesto automáticamente desde la barra: mientras no se edite, manda la barra.
+    private var autoText = ""
+
+    val typedText: String get() = state.trim().takeIf { it != autoText }.orEmpty()
+
+    fun fill(bar: String) {
+        if (typedText.isEmpty()) {
+            state = bar
+            autoText = bar
+        }
+    }
+}
 
 // El menú empieza por "Priorizar nuevas versiones" (la opción por defecto). Por eso la posición del menú
 // NO coincide con GROUP_MODE_*: se traduce con groupModeFromPanel.
@@ -98,10 +110,23 @@ internal class GroupStatusFilter :
         arrayOf("Automático (MyAnimeList)", "Desconocido", "En emisión", "Completado"),
     )
 
+// Una casilla por cada línea del ajuste "Búsquedas guardadas".
+internal class SavedTermFilter(term: String) : AnimeFilter.CheckBox(term)
+
+internal class SavedSearchesFilter(terms: List<String>) : AnimeFilter.Group<SavedTermFilter>("Búsquedas guardadas", terms.map { SavedTermFilter(it) })
+
+// Texto de las casillas marcadas, en el orden de la lista.
+internal fun selectedTerms(filters: AnimeFilterList): String = filters.filterIsInstance<SavedSearchesFilter>()
+    .flatMap { group -> group.state.filter { it.state } }
+    .joinToString(" ") { it.name }
+
+// Las palabras guardadas van antes del nombre: así cleanGroupQuery reconoce el grupo inicial.
+internal fun withTerms(terms: String, query: String): String = "$terms $query".trim()
+
 // Qué filtros se muestran depende del ajuste "Filtros visibles" ([mode]). El código lee los filtros por tipo y
 // usa valores por defecto si falta alguno, así que ocultarlos es seguro. Sin los de sintéticos,
 // "group:" solo usa MyAnimeList si se escribe "::mal".
-internal fun buildFilterList(mode: String, categories: List<CategoryOption>): AnimeFilterList {
+internal fun buildFilterList(mode: String, categories: List<CategoryOption>, savedTerms: List<String>): AnimeFilterList {
     val basic = listOf<AnimeFilter<*>>(
         SortList(availableSorts.map { it.name }.toTypedArray()),
         FilterList(availableFilters.map { it.name }.toTypedArray()),
@@ -109,7 +134,6 @@ internal fun buildFilterList(mode: String, categories: List<CategoryOption>): An
     )
     val grouping = listOf<AnimeFilter<*>>(
         SyntheticTypeFilter(),
-        GroupQueryFilter(),
         GroupStatusFilter(),
         GroupModeFilter(),
     )
@@ -118,5 +142,8 @@ internal fun buildFilterList(mode: String, categories: List<CategoryOption>): An
         FILTERS_MODE_GROUP -> grouping
         else -> basic + grouping
     }
-    return AnimeFilterList(*visible.toTypedArray())
+    val saved = if (savedTerms.isEmpty()) emptyList() else listOf<AnimeFilter<*>>(SavedSearchesFilter(savedTerms))
+    // El campo de texto va arriba para que el teclado no lo tape.
+    val queryField = if (mode == FILTERS_MODE_BASIC) emptyList() else listOf<AnimeFilter<*>>(GroupQueryFilter())
+    return AnimeFilterList(*(saved + queryField + visible).toTypedArray())
 }
